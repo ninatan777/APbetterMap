@@ -163,7 +163,7 @@ class POIIndex:
         return (p for p, name, label in self.search_text if query in name or query in label)
 
     def visible(self, center, zoom, width, height, filters, done, hide_done, extras=(), selected=None,
-                allowed_ids=None):
+                allowed_ids=None, *, max_points=400):
         x, y = center
         dx, dy = (width/2+12)/zoom, (height/2+12)/zoom
         candidates = list(extras)
@@ -196,7 +196,7 @@ class POIIndex:
             if cell not in occupied:
                 result.append(p)
                 occupied.add(cell)
-                if len(result) == 400:
+                if len(result) == max_points:
                     break
         return result
 

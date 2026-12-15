@@ -79,12 +79,12 @@ class OverlayPerformanceTests(unittest.TestCase):
         pins_mock = Mock(return_value=(points, set()))
 
         with patch.object(overlay, "viewport_image", wraps=overlay.viewport_image) as vp_mock:
-            # 首次绘制：构建带 OVERLAY_MARGIN=64 边距的大底图，非编辑态有底图间隔为 0.25s
+            # Upload the buffered image once, then move it beneath the marker.
             ow.last_fix = ("xysg", (1000.0, 1000.0), 4)
             ow.draw(10.0, 260, 260, False, {"xysg": fake_map}, pins_mock, 1)
             self.assertEqual(vp_mock.call_count, 1)
             self.assertEqual(pins_mock.call_count, 1)
-            self.assertAlmostEqual(ow.next_draw, 10.25)
+            self.assertAlmostEqual(ow.next_draw, 10 + overlay.OVERLAY_FRAME_INTERVAL)
             self.assertEqual(ow.base.size, (260 + 2 * overlay.OVERLAY_MARGIN, 260 + 2 * overlay.OVERLAY_MARGIN))
             first_photo = ow.photo
 
@@ -95,19 +95,114 @@ class OverlayPerformanceTests(unittest.TestCase):
             self.assertEqual(vp_mock.call_count, 1)
             self.assertEqual(pins_mock.call_count, 1)
 
-            # 在 64px 边距内移动（dx=+40, dy=-30）：仅切片贴玩家箭头，不调用 viewport_image 和 pins
             ow.last_fix = ("xysg", (1040.0, 970.0), 5)
-            ow.draw(10.60, 260, 260, False, {"xysg": fake_map}, pins_mock, 1)
-            self.assertIsNot(ow.photo, first_photo)
+            ow.draw(10.34, 260, 260, False, {"xysg": fake_map}, pins_mock, 1)
+            self.assertIs(ow.photo, first_photo)
+            self.assertEqual(ow.canvas.coords(ow.map_item),
+                             [-overlay.OVERLAY_MARGIN-40, -overlay.OVERLAY_MARGIN+30])
+            self.assertEqual(ow.canvas.coords(ow.player_item), [130, 130])
             self.assertEqual(vp_mock.call_count, 1)
             self.assertEqual(pins_mock.call_count, 1)
 
-            # 移动超出 64px 边距（dx=+72）：触发底图缓存重建并锚定新坐标
-            ow.last_fix = ("xysg", (1072.0, 1000.0), 5)
-            ow.draw(10.90, 260, 260, False, {"xysg": fake_map}, pins_mock, 1)
+            beyond = 1000 + overlay.OVERLAY_MARGIN + 8
+            ow.last_fix = ("xysg", (beyond, 1000.0), 5)
+            ow.draw(10.38, 260, 260, False, {"xysg": fake_map}, pins_mock, 1)
+            self.assertEqual(ow.base_qpos, (beyond, 1000))
             self.assertEqual(vp_mock.call_count, 2)
-            self.assertEqual(pins_mock.call_count, 2)
-            self.assertEqual(ow.base_qpos, (1072, 1000))
+            self.assertIsNot(ow.photo, first_photo)
+            ow.draw(10.39, 260, 260, False, {"xysg": fake_map}, pins_mock, 2)
+            self.assertEqual(vp_mock.call_count, 3)
+            ow.draw(10.40, 260, 260, True, {"xysg": fake_map}, pins_mock, 2)
+            self.assertEqual(ow.canvas.itemcget(ow.player_item, "state"), "hidden")
+            ow.draw(10.41, 260, 260, False, {"xysg": fake_map}, pins_mock, 2)
+            self.assertEqual(ow.canvas.itemcget(ow.player_item, "state"), "normal")
+            self.assertEqual(vp_mock.call_count, 3)
+
+    def test_only_moving_or_dragged_overlay_schedules_fast_ticks(self):
+        win = ui.MapWindow.__new__(ui.MapWindow)
+        win.root, win.overlay = Mock(), Mock()
+        win.overlay_timer = None
+        win.overlay.shown, win.overlay.drag, win.overlay.motion = True, None, None
+        win.overlay.rect = (10, 10, 240, 240)
+        win.fix, win.maps, win.overlay_revision = None, {}, 0
+        win.schedule_overlay_tick()
+        win.root.after.assert_not_called()
+        win.overlay.motion = (1, .15, (100, 200), 0)
+        win.schedule_overlay_tick()
+        win.schedule_overlay_tick()
+        win.root.after.assert_called_once()
+        win.overlay.draw.side_effect = lambda *a: setattr(win.overlay, "motion", None)
+        win.overlay_tick()
+        win.overlay.draw.assert_called_once()
+        win.overlay.update.assert_not_called()
+        self.assertIsNone(win.overlay_timer)
+        win.overlay.drag = (0, 0, 240, 240, False)
+        win.schedule_overlay_tick()
+        win.root.after.assert_called_with(16, win.overlay_tick)
+        win.publish_auto_done_options = Mock()
+        win.overlay.move_drag.side_effect = lambda _: setattr(win.overlay, "drag", None)
+        win.overlay_tick()
+        win.overlay.move_drag.assert_called_once()
+        win.overlay.update.assert_not_called()
+        win.publish_auto_done_options.assert_called_once()
+        win.overlay.shown = False
+        win.overlay_tick()
+        self.assertIsNone(win.overlay_timer)
+        win.overlay.draw.assert_called_once()
+
+
+class MainPanTests(unittest.TestCase):
+    def test_dense_pan_reuses_tiles_preserves_hit_order_and_invalidates(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        w = ui.MapWindow.__new__(ui.MapWindow)
+        w.root, w.canvas = root, tk.Canvas(root)
+        w.map_item = w.canvas.create_image(0, 0, anchor="nw")
+        w.ring = w.canvas.create_oval(0, 0, 0, 0)
+        w.region, w.center = "fls", (960, 960)
+        w.pin_items, w.drawing_items, w.map_cache, w.map_view = {}, {}, None, None
+        w.selected = Point("chosen", "选中", "宝箱", 960, 960)
+        points = [Point(str((x, y)), "宝箱", "宝箱", x, y)
+                  for x in range(192, 1800, 24) for y in range(288, 1728, 24)]
+        index = POIIndex([*points, w.selected])
+        w.pois = {"fls": index}
+        w.pin_style = lambda: ui.LEGACY_PIN_STYLE
+        w.extra_points = lambda region: ()
+        w.search_allowed_ids = None
+        w.store = SimpleNamespace(data={"filters": {}}, done=lambda region: set())
+        w.hide_done = Mock(get=Mock(return_value=False))
+        w.visible_catches = Mock(return_value=[])
+        w.explore_view = Mock(return_value=(None, None))
+        w.uncovered_view = Mock(return_value=())
+        w.spawn_view = Mock(return_value=(None, None))
+        w.shown_presets = Mock(return_value=[])
+        w.drawings = Mock(return_value=[])
+        w.region_layers = lambda: (False, False, False)
+        w.maps, w.spawn_cache = {}, None
+        w.dirty_layers = w.drawings_dirty = True
+        with patch.object(index, "visible", wraps=index.visible) as visible:
+            w.draw_tiles(960, 720, 1, ())
+            calls = visible.call_count
+            self.assertEqual(w.hit(SimpleNamespace(x=480, y=360)), w.selected)
+            self.assertEqual(w.hit(SimpleNamespace(x=912, y=360)).x, 1392)
+            w.dirty_layers = w.drawings_dirty = False
+            w.center = (986, 968)
+            w.draw_tiles(960, 720, 1, ())
+            self.assertLessEqual(visible.call_count, calls + 1)  # one tile of lookahead
+            self.assertEqual(w.hit(SimpleNamespace(x=454, y=352)), w.selected)
+            self.assertEqual(w.canvas.coords(w.ring), [441, 339, 467, 365])
+            w.visible_catches.assert_called_once()
+            w.center = (1360, 968)
+            w.draw_tiles(960, 720, 1, ())
+            self.assertLess(visible.call_count, 2 * calls)
+            self.assertEqual(w.hit(SimpleNamespace(x=80, y=352)), w.selected)
+            self.assertEqual(w.hit(SimpleNamespace(x=880, y=352)).x, 1752)
+            w.search_allowed_ids = set()
+            w.dirty_layers = True
+            w.draw_tiles(960, 720, 1, ())
+            self.assertIsNone(w.hit(SimpleNamespace(x=80, y=352)))
+            self.assertEqual(w.canvas.itemcget(w.ring, "state"), "hidden")
 
 
 class MainWindowOcclusionTests(unittest.TestCase):

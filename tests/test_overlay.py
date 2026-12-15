@@ -13,6 +13,29 @@ from bsm.store import overlay_defaults
 
 
 class OverlayMathTests(unittest.TestCase):
+    def test_interpolation_wraps_heading_and_stops_on_discontinuity(self):
+        ow = OverlayWindow(None, overlay_defaults(), Mock())
+        def fix(x, region="fls"):
+            return SimpleNamespace(x=x, y=200, region=region)
+
+        ow.update_motion(1, 7, fix(100), 355)
+        ow.update_motion(1.2, 7, fix(116), 5)
+        ow.update_motion(1.24, 7, fix(116), 5)
+        region, (x, y), angle = ow.display_fix(1.28)
+        self.assertAlmostEqual(x, 108)
+        self.assertEqual((region, y, angle), ("fls", 200, 0))
+        self.assertEqual(ow.display_fix(1.37), ("fls", (116, 200), 1))
+        self.assertIsNone(ow.motion)
+        for now, hwnd, target in ((1.4, 7, fix(500)), (1.6, 7, fix(508, "xysg")),
+                                   (1.8, 9, fix(516, "xysg")), (3, 9, fix(526, "xysg"))):
+            ow.update_motion(now, hwnd, target, 20)
+            self.assertIsNone(ow.motion)
+            self.assertEqual(ow.display_fix(now)[1], (target.x, target.y))
+        ow.update_motion(3.2, 9, fix(534, "xysg"), 20)
+        self.assertIsNotNone(ow.motion)
+        ow.update_motion(3.22, 9, None, None)
+        self.assertIsNone(ow.motion)
+
     def test_relative_position_follows_client(self):
         client = (-2560, 20, 2560, 1440)
         relative = (.025, .32)
