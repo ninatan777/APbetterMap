@@ -159,18 +159,18 @@ class MinimapGeometryAndVisionTests(unittest.TestCase):
         targets = {"xysg": md.RegionTargets([point])}
         maps = {"xysg": fmap}
 
-        # 1. 无图标（含逐通道亮度/对比度偏移 + 轻度模糊 + 高斯噪点）：连续 5 帧且 >= 1.2s 触发
+        # 1. 无图标（含逐通道亮度/对比度偏移 + 轻度模糊 + 高斯噪点）：连续 4 帧且 >= 1.2s 触发
         monitor = md.MinimapDoneMonitor()
         triggered = []
-        for step in range(5):
-            now = step * 0.30
+        for step in range(4):
+            now = step * 0.40
             frame = _synthesize_live_frame(
                 fmap, true_fix, gain=(0.86, 0.91, 0.83), bias=(18, 12, 24),
                 blur_sigma=0.55, noise_std=3.0, seed=100 + step,
             )
             done_ids, summary = monitor.step(frame, noisy_fix, maps, targets, now)
             self.assertEqual(summary["absent"], 1)
-            if step < 4:
+            if step < 3:
                 self.assertEqual(done_ids, ())
             triggered.extend(done_ids)
         self.assertEqual(triggered, ["c1"])
@@ -190,12 +190,12 @@ class MinimapGeometryAndVisionTests(unittest.TestCase):
                     fmap, true_fix, gain=(0.90, 0.90, 0.90), bias=(14, 14, 14),
                     blur_sigma=0.4, noise_std=2.5, seed=7,
                 )
-                # 先累计 4 帧 absent（差 1 帧就要触发）
-                for step in range(4):
-                    ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, step * 0.30)
+                # 先累计 3 帧 absent（差 1 帧就要触发）
+                for step in range(3):
+                    ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, step * 0.40)
                     self.assertEqual(ids, ())
 
-                # 第 5 帧出现带偏移图标 -> 必须判为 present，清零并进入 5.0s 冷却
+                # 第 4 帧出现带偏移图标 -> 必须判为 present，清零并进入 5.0s 冷却
                 icon_frame = clean_frame.copy()
                 cv2.circle(icon_frame, (round(u) + dx, round(v) + dy), 7, bgr_color, -1, cv2.LINE_AA)
                 ids, summary = mon.step(icon_frame, noisy_fix, maps, targets, 1.20)
@@ -203,16 +203,16 @@ class MinimapGeometryAndVisionTests(unittest.TestCase):
                 self.assertEqual(summary["present"], 1)
 
                 # 冷却期（1.20 ~ 6.20s）内即使图标消失，也绝不累计或触发
-                for step in range(1, 16):
-                    t = 1.20 + step * 0.30  # 1.50 .. 5.70 < 6.20
+                for step in range(1, 13):
+                    t = 1.20 + step * 0.40  # 1.60 .. 6.00 < 6.20
                     ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, t)
                     self.assertEqual(ids, ())
 
-                # 冷却期结束后（t >= 6.20），重新连续满 5 帧才触发
-                for step in range(4):
-                    ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, 6.30 + step * 0.30)
+                # 冷却期结束后（t >= 6.20），重新连续满 4 帧才触发
+                for step in range(3):
+                    ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, 6.40 + step * 0.40)
                     self.assertEqual(ids, ())
-                ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, 6.30 + 4 * 0.30)
+                ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, 6.40 + 3 * 0.40)
                 self.assertEqual(ids, ("c1",))
 
     def test_flat_map_triggers_when_absent_and_blocks_icons(self):
@@ -222,26 +222,32 @@ class MinimapGeometryAndVisionTests(unittest.TestCase):
         targets = {"xysg": md.RegionTargets([point])}
         maps = {"xysg": fmap}
 
-        # 有暗色偏移图标时坚决不触发
+        # 有暗色偏移图标时坚决不触发（首帧判 present 后进入 5s 冷却跳过，冷却期满再次判 present）
         u, v = md.project_to_minimap(point.x, point.y, fix)
         monitor = md.MinimapDoneMonitor()
-        for step in range(8):
+        for step in range(15):
+            now = step * 0.40
             frame = _synthesize_live_frame(
                 fmap, fix, gain=(0.92, 0.94, 0.90), bias=(12, 8, 15), noise_std=2.2, seed=200 + step
             )
             cv2.circle(frame, (round(u) + 6, round(v) - 6), 6, (50, 78, 55), -1, cv2.LINE_AA)
-            ids, summary = monitor.step(frame, fix, maps, targets, step * 0.30)
+            ids, summary = monitor.step(frame, fix, maps, targets, now)
             self.assertEqual(ids, ())
-            self.assertEqual(summary["present"], 1)
+            if step in (0, 13):
+                self.assertEqual(summary["present"], 1)
+                self.assertEqual(summary["cooldown"], 0)
+            else:
+                self.assertEqual(summary["present"], 0)
+                self.assertEqual(summary["cooldown"], 1)
 
-        # 无图标平坦底图连续 5 帧自动触发
+        # 无图标平坦底图连续 4 帧自动触发
         monitor.reset()
         fired = []
-        for step in range(5):
+        for step in range(4):
             frame = _synthesize_live_frame(
                 fmap, fix, gain=(0.92, 0.94, 0.90), bias=(12, 8, 15), noise_std=2.2, seed=300 + step
             )
-            ids, summary = monitor.step(frame, fix, maps, targets, step * 0.30)
+            ids, summary = monitor.step(frame, fix, maps, targets, step * 0.40)
             self.assertEqual(summary["absent"], 1)
             fired.extend(ids)
         self.assertEqual(fired, ["w1"])
@@ -302,7 +308,7 @@ class ChallengeGreenCheckmarkTests(unittest.TestCase):
                         targets = {"xysg": md.RegionTargets([pt])}
                         mon = md.MinimapDoneMonitor()
                         fired = []
-                        for step in range(5):
+                        for step in range(4):
                             frame = _synthesize_live_frame(
                                 fmap, fix, gain=(0.94, 0.97, 0.92), bias=(10, 6, 12),
                                 blur_sigma=0.35, noise_std=2.0, seed=400 + step,
@@ -311,7 +317,7 @@ class ChallengeGreenCheckmarkTests(unittest.TestCase):
                             prep = md.prepare_minimap_frame(frame, noisy_fix, fmap)
                             obs = md.inspect_point_on_prepared(pt, noisy_fix, prep)
                             self.assertEqual((obs.status, obs.reason), ("absent", "challenge_green_check"))
-                            ids, _ = mon.step(frame, noisy_fix, {"xysg": fmap}, targets, step * 0.30)
+                            ids, _ = mon.step(frame, noisy_fix, {"xysg": fmap}, targets, step * 0.40)
                             fired.extend(ids)
                         self.assertEqual(fired, ["ch-ok"])
 
@@ -326,14 +332,13 @@ class ChallengeGreenCheckmarkTests(unittest.TestCase):
 
         mon = md.MinimapDoneMonitor()
         for step in range(3):
-            self.assertEqual(mon.step(clean_frame, fix, {"xysg": fmap}, targets, step * 0.30)[0], ())
-        # 第 4、5 帧切换成另一种完成形态 -> 重新计数，不能在第 5 帧拼凑触发
-        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 0.90)[0], ())
+            self.assertEqual(mon.step(clean_frame, fix, {"xysg": fmap}, targets, step * 0.40)[0], ())
+        # 第 4 帧切换成另一种完成形态 -> 重新计数，不能在第 4 帧拼凑触发
         self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 1.20)[0], ())
-        # 继续保持带绿勾满 5 帧（0.90 .. 2.10）后正常触发
-        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 1.50)[0], ())
-        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 1.80)[0], ())
-        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 2.10)[0], ("ch-clean",))
+        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 1.60)[0], ())
+        # 继续保持带绿勾满 4 帧（1.20 .. 2.40）后正常触发
+        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 2.00)[0], ())
+        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 2.40)[0], ("ch-clean",))
 
     def test_unfinished_challenge_on_lush_green_grass_never_false_triggers_and_enters_cooldown(self):
         grass_map = _make_lush_grass_map(seed=505)
@@ -348,11 +353,11 @@ class ChallengeGreenCheckmarkTests(unittest.TestCase):
 
                 checked_frame = _synthesize_live_frame(grass_map, fix, noise_std=2.0, seed=12)
                 _draw_challenge_icon(checked_frame, icx, icy, check_kind="stroke")
-                # 先喂 4 帧带绿勾（差 1 帧完成）
-                for step in range(4):
-                    self.assertEqual(mon.step(checked_frame, fix, {"xysg": grass_map}, targets, step * 0.30)[0], ())
+                # 先喂 3 帧带绿勾（差 1 帧完成）
+                for step in range(3):
+                    self.assertEqual(mon.step(checked_frame, fix, {"xysg": grass_map}, targets, step * 0.40)[0], ())
 
-                # 第 5 帧为鲜绿草地上的未完成挑战图标（无绿勾）-> 绝不误报，必须判 present 并进入 5s 冷却
+                # 第 4 帧为鲜绿草地上的未完成挑战图标（无绿勾）-> 绝不误报，必须判 present 并进入 5s 冷却
                 unfin_frame = _synthesize_live_frame(grass_map, fix, noise_std=2.0, seed=13)
                 _draw_challenge_icon(unfin_frame, icx, icy, check_kind=None)
                 prep = md.prepare_minimap_frame(unfin_frame, fix, grass_map)
@@ -364,8 +369,8 @@ class ChallengeGreenCheckmarkTests(unittest.TestCase):
                 self.assertEqual(summary["present"], 1)
 
                 # 冷却期内即使换回带绿勾帧也不触发
-                for step in range(1, 10):
-                    ids, _ = mon.step(checked_frame, fix, {"xysg": grass_map}, targets, 1.20 + step * 0.30)
+                for step in range(1, 12):
+                    ids, _ = mon.step(checked_frame, fix, {"xysg": grass_map}, targets, 1.20 + step * 0.40)
                     self.assertEqual(ids, ())
 
     def test_non_challenge_categories_and_green_interference_or_corner_occlusion_do_not_trigger(self):
@@ -516,14 +521,14 @@ class SafetyGuardsAndWhitelistTests(unittest.TestCase):
             p_top_left_hud, p_bottom_left_hud, p_fog, p_valid,
         ])}
         for step in range(12):
-            ids, _ = monitor.step(clean_frame, low_fix, {"xysg": fmap}, targets, step * 0.30)
+            ids, _ = monitor.step(clean_frame, low_fix, {"xysg": fmap}, targets, step * 0.40)
             self.assertEqual(ids, ())
 
         # 正常高分 fix 下，所有禁区点连续喂 10 帧也绝不触发，只有合法安全区点 p_valid 触发
         monitor.reset()
         fired = []
         for step in range(10):
-            ids, _ = monitor.step(fog_frame, fix, {"xysg": fmap}, targets, step * 0.30)
+            ids, _ = monitor.step(fog_frame, fix, {"xysg": fmap}, targets, step * 0.40)
             fired.extend(ids)
         # p_valid 在 (CENTER[0]+65, CENTER[1]) 处正好位于 fog_frame 的迷雾内，因此连 p_valid 也不会误触发！
         self.assertEqual(fired, [])
@@ -575,8 +580,8 @@ class SafetyGuardsAndWhitelistTests(unittest.TestCase):
         forced_targets = {"xysg": md.RegionTargets(points)}
         monitor = md.MinimapDoneMonitor()
         triggered_ids = set()
-        for step in range(6):
-            ids, _ = monitor.step(frame, fix, {"xysg": fmap}, forced_targets, step * 0.30)
+        for step in range(5):
+            ids, _ = monitor.step(frame, fix, {"xysg": fmap}, forced_targets, step * 0.40)
             triggered_ids.update(ids)
         by_id = {p.id: p.category for p in points}
         self.assertEqual({by_id[pid] for pid in triggered_ids}, expected_allowed)
@@ -607,15 +612,15 @@ class SafetyGuardsAndWhitelistTests(unittest.TestCase):
         self.assertIsNone(md.prepare_minimap_frame(bad_frame, fix, fmap))
 
         mon = md.MinimapDoneMonitor()
-        for step in range(4):
-            ids, _ = mon.step(clean_frame, fix, maps, targets, step * 0.30)
+        for step in range(3):
+            ids, _ = mon.step(clean_frame, fix, maps, targets, step * 0.40)
             self.assertEqual(ids, ())
-        # 第 5 帧画面失配 -> 返回 inconclusive 并打断连续计数
+        # 第 4 帧画面失配 -> 返回 inconclusive 并打断连续计数
         ids, summary = mon.step(bad_frame, fix, maps, targets, 1.20)
         self.assertEqual(ids, ())
         self.assertEqual(summary["inconclusive"], 1)
-        # 下一帧恢复干净也不能拼凑成第 5 帧触发，必须重新满 5 帧
-        ids, _ = mon.step(clean_frame, fix, maps, targets, 1.50)
+        # 下一帧恢复干净也不能拼凑成第 4 帧触发，必须重新满 4 帧
+        ids, _ = mon.step(clean_frame, fix, maps, targets, 1.60)
         self.assertEqual(ids, ())
 
 

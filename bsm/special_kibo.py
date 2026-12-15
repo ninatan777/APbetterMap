@@ -1,6 +1,7 @@
 """Recognize the special-kibo icon in an existing minimap crop."""
 
 from collections import deque
+import math
 from pathlib import Path
 import sys
 
@@ -29,15 +30,39 @@ def load_template():
     return template
 
 
+def _has_enough_purple(frame_bgr, min_pixels):
+    """快速预检整帧紫色像素数量（全 24-bit 色域零漏检必要条件），不足阈值时直接短路。"""
+    needed = max(1, int(math.ceil(min_pixels)))
+    b, g, r = frame_bgr[:, :, 0], frame_bgr[:, :, 1], frame_bgr[:, :, 2]
+    blue_dom = (b >= 118) & (b > g)
+    if int(np.count_nonzero(blue_dom)) < needed:
+        return False
+    # H in [115, 150], S >= 71, V >= 121 必满足 R <= B + 4, B - min(G, R) >= 33 且 G - R <= (B >> 2) + 1
+    candidates = (
+        blue_dom
+        & (cv2.subtract(r, b) <= 4)
+        & (cv2.subtract(b, np.minimum(g, r)) >= 33)
+        & (cv2.subtract(g, r) <= (b >> 2) + 1)
+    )
+    if int(np.count_nonzero(candidates)) < needed:
+        return False
+    hsv = cv2.cvtColor(frame_bgr[candidates].reshape(-1, 1, 3), cv2.COLOR_BGR2HSV)
+    return cv2.countNonZero(cv2.inRange(hsv, PURPLE_LOWER, PURPLE_UPPER)) >= needed
+
+
 def detect(frame_bgr, template):
-    return detect_score(frame_bgr, template)[0]
+    return detect_score(frame_bgr, template, fast_reject=True)[0]
 
 
-def detect_score(frame_bgr, template, *, scaled_templates=None):
+def detect_score(frame_bgr, template, *, scaled_templates=None, fast_reject=None):
     frame_h, frame_w = frame_bgr.shape[:2]
     scale = frame_h / FRAME_SIZE[1]
     height, width = (round(size * scale) for size in template.shape[:2])
     if min(height, width) < MIN_TEMPLATE_SIZE or height > frame_h or width > frame_w:
+        return False, 0.0
+    if fast_reject is None:
+        fast_reject = scaled_templates is not None
+    if fast_reject and not _has_enough_purple(frame_bgr, MIN_PURPLE * scale**2):
         return False, 0.0
     size = width, height
     scaled = scaled_templates.get(size) if scaled_templates is not None else None

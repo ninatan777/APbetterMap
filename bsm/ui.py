@@ -15,11 +15,11 @@ import webbrowser
 
 from PIL import Image, ImageTk
 
-from .automark import AUTO_RADIUS, CATEGORIES_BY_HINT, FIX_MAX_AGE
+from .automark import ALL_AUTO_CATEGORIES, AUTO_RADIUS, CATEGORIES_BY_HINT, FIX_MAX_AGE
 from .minimap_done import MINIMAP_AUTO_CATEGORIES, build_target_snapshot
 from .capture import (ENGINE_CLASSES, GameWindowPreference, ancestor, browser_window, foreground, web_browser,
                       game_window_choices, is_window, mouse_down, preferred_game_window, set_foreground,
-                      show_window, suppress_startup_activation)
+                      show_window, suppress_startup_activation, window_rect)
 from .config import save
 from .hotkey import GlobalHotkey, event_hotkey, hotkey_hint
 from .locator import FOG_STATE
@@ -111,6 +111,82 @@ def nearest_auto_candidate(index, fix, region, filters, done, hint):
     allowed = CATEGORIES_BY_HINT.get(hint, CATEGORIES_BY_HINT[None])
     visible = {p.category: p.category in allowed and enabled(p.category, filters) for p in index.points}
     return nearest_done_candidate(index, fix, region, visible, done, radius=AUTO_RADIUS)
+
+
+def _valid_rect(rect):
+    return (
+        isinstance(rect, tuple)
+        and len(rect) == 4
+        and all(isinstance(v, (int, float)) for v in rect)
+        and rect[2] > 1
+        and rect[3] > 1
+    )
+
+
+def _rect_union(first, second):
+    if first is None:
+        return second
+    if second is None:
+        return first
+    x1 = min(first[0], second[0])
+    y1 = min(first[1], second[1])
+    x2 = max(first[0] + first[2], second[0] + second[2])
+    y2 = max(first[1] + first[3], second[1] + second[3])
+    return x1, y1, x2 - x1, y2 - y1
+
+
+def _main_window_occluded(window):
+    """非置顶主窗口处于正常映射态，且被当前前台游戏窗口/客户区完全覆盖。"""
+    if not isinstance(window, MapWindow):
+        return False
+    root = getattr(window, "root", None)
+    store = getattr(window, "store", None)
+    data = getattr(store, "data", None)
+    if root is None or not isinstance(data, dict) or data.get("main_topmost", False):
+        return False
+    try:
+        if root.state() not in ("normal", "zoomed"):
+            return False
+    except tk.TclError:
+        return False
+    snapshot = getattr(window, "overlay_snapshot", None)
+    if not (isinstance(snapshot, tuple) and len(snapshot) >= 2):
+        return False
+    game_hwnd, game_client = snapshot[0], snapshot[1]
+    if not (isinstance(game_hwnd, int) and game_hwnd > 0):
+        return False
+    if foreground() != game_hwnd:
+        return False
+    try:
+        top_hwnd = ancestor(root.winfo_id(), 2)
+        if isinstance(top_hwnd, int) and top_hwnd == game_hwnd:
+            return False
+        mx, my, mw, mh = root.winfo_rootx(), root.winfo_rooty(), root.winfo_width(), root.winfo_height()
+    except (tk.TclError, OSError):
+        return False
+    if mw <= 1 or mh <= 1:
+        return False
+    client_val = game_client if _valid_rect(game_client) else None
+    win_val = window_rect(game_hwnd)
+    if not _valid_rect(win_val):
+        win_val = None
+    cover = _rect_union(client_val, win_val)
+    if cover is None:
+        return False
+    gx, gy, gw, gh = cover
+    return gx <= mx and gy <= my and gx + gw >= mx + mw and gy + gh >= my + mh
+
+
+def _should_defer_draw(window):
+    root = getattr(window, "root", None)
+    if root is None:
+        return False
+    try:
+        if root.state() == "iconic":
+            return True
+    except tk.TclError:
+        return False
+    return _main_window_occluded(window)
 
 
 class MapWindow:
@@ -559,6 +635,7 @@ class MapWindow:
         self.tab_frames[key].pack(fill="both", expand=True)
         self.current_tab = key
         self.tab_bar.set(key)
+        self.sync_mount_worker()
         if key == "sweep":
             self.refresh_sweep_ui()
         elif key == "routes":
@@ -963,6 +1040,18 @@ class MapWindow:
         flag = getattr(self.worker, "sweep_active", None)
         if flag is not None:
             (flag.set if self.sweep.enabled else flag.clear)()
+        self.sync_mount_worker()
+
+    def sync_mount_worker(self):
+        worker = getattr(self, "worker", None)
+        if worker is None:
+            return
+        mode = getattr(self, "move_mode", "auto")
+        sweep = getattr(self, "sweep", None)
+        sweep_on = bool(sweep.enabled) if sweep is not None else True
+        tab_on = getattr(self, "current_tab", None) == "sweep"
+        pending = bool(getattr(self, "mount_pending", False))
+        worker.mount_detect_enabled = (mode == "auto") and (sweep_on or tab_on or pending)
 
     def sweep_stats(self, region):
         index = self.pois.get(region)
@@ -1078,6 +1167,7 @@ class MapWindow:
     def set_move_mode(self, mode):
         self.move_mode = mode
         self.move_picker.set(mode)
+        self.sync_mount_worker()
         self.refresh_move_info()
 
     def redetect_mount(self):
@@ -3275,6 +3365,8 @@ class MapWindow:
         self.root.wm_attributes("-topmost", enabled)
         self.store.data["main_topmost"] = enabled
         self.topmost_button.update_label("📌", enabled)
+        if enabled and getattr(self, "draw_deferred", False):
+            self.request_draw()
         self.schedule_save()
 
     def apply_main_opacity(self):
@@ -3328,17 +3420,24 @@ class MapWindow:
         if worker is None or store is None:
             return
         pois = getattr(self, "pois", None) or {}
+        filters = store.data.get("filters", {})
+        auto_enabled = bool(store.data.get("auto_done", True))
         done_by_region = {region: store.done(region) for region in pois}
         hidden_by_region = {region: store.hidden(region) for region in pois}
         undone = getattr(self, "auto_undone", None) or {}
         worker.minimap_done_targets = build_target_snapshot(
-            pois,
-            store.data.get("filters", {}),
-            done_by_region,
-            undone,
-            hidden_by_region,
-            auto_enabled=bool(store.data.get("auto_done", True)),
+            pois, filters, done_by_region, undone, hidden_by_region,
+            auto_enabled=auto_enabled,
         )
+        if not auto_enabled:
+            worker.auto_mark_targets = {}
+        elif getattr(self, "source_pois", None) or pois:
+            worker.auto_mark_targets = build_target_snapshot(
+                pois, filters, done_by_region, undone, hidden_by_region,
+                auto_enabled=True, categories=ALL_AUTO_CATEGORIES,
+            )
+        else:
+            worker.auto_mark_targets = None
 
     def toggle_special_kibo(self, key):
         self.store.data[key] = not self.store.data[key]
@@ -4560,16 +4659,26 @@ class MapWindow:
                 self.close_migration_card()
             if self.current_tab == "nearby":
                 self.refresh_nearby()
-            if self.fix and self.follow:
-                dx, dy = self.fix.x-self.center[0], self.fix.y-self.center[1]
-                if dx or dy:
-                    if math.hypot(dx, dy)*self.view_zoom() < .8:
+            deferred = _should_defer_draw(self)
+            was_deferred = bool(getattr(self, "draw_deferred", False))
+            if deferred:
+                self.draw_deferred = True
+                if self.fix and self.follow:
+                    self.center = self.fix.x, self.fix.y
+            else:
+                if was_deferred:
+                    self.draw_deferred = False
+                    if self.fix and self.follow:
                         self.center = self.fix.x, self.fix.y
-                    else:
-                        self.center = self.center[0]+dx*.33, self.center[1]+dy*.33
                     self.request_draw()
-            if getattr(self, "draw_deferred", False) and self.root.state() != "iconic":
-                self.request_draw()
+                elif self.fix and self.follow:
+                    dx, dy = self.fix.x-self.center[0], self.fix.y-self.center[1]
+                    if dx or dy:
+                        if math.hypot(dx, dy)*self.view_zoom() < .8:
+                            self.center = self.fix.x, self.fix.y
+                        else:
+                            self.center = self.center[0]+dx*.33, self.center[1]+dy*.33
+                        self.request_draw()
         finally:
             self.poll_timer = self.root.after(40, self.poll)
 
@@ -4582,7 +4691,8 @@ class MapWindow:
             self.schedule_save()
 
     def request_draw(self):
-        if getattr(self, "draw_deferred", False) and self.root.state() == "iconic":
+        if _should_defer_draw(self):
+            self.draw_deferred = True
             return
         if not self.draw_pending:
             self.draw_pending = True
@@ -4624,7 +4734,7 @@ class MapWindow:
     def draw(self):
         self.draw_pending = False
         # Keep the invalidation pending until the window can paint again.
-        self.draw_deferred = self.root.state() == "iconic"
+        self.draw_deferred = _should_defer_draw(self)
         if self.draw_deferred:
             return
         c = self.canvas

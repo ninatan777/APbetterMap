@@ -23,19 +23,21 @@ from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
 from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
 from bsm import minimap_done, special_kibo
-from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTERVAL, classify_toasts,
-                         exp_popup_region, has_exp_badge, has_pickup_text, pickup_region,
-                         pickup_text_band, read_exp)
+from bsm.automark import (AUTO_GATE_METERS, AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTERVAL,
+                         classify_toasts, exp_popup_region, has_exp_badge, has_pickup_text,
+                         pickup_region, pickup_text_band, read_exp)
 from bsm.overlay import intersects_roi
-from bsm.mount import (MountMonitor, detect_mobile_mount_state, detect_mount_state, mount_crop,
-                       mount_from_text, mount_text_bands, mount_text_region)
+from bsm.mount import (MountMonitor, MountState, detect_mobile_mount_state, detect_mount_state,
+                       has_mount_text_strokes, mount_crop, mount_from_text, mount_text_bands,
+                       mount_text_region, mount_view_thumb, mount_view_unchanged)
 from bsm.poi import FILES, POIIndex
+from bsm.render import METERS_PER_PIXEL
 from bsm.locator import FOG_STATE, Matcher, SCALES, WIDE_SCALES, Tracker
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
 
 
 SEARCH_TIMEOUT_MIN = 10
-MOUNT_SAMPLE_INTERVAL = .25
+MOUNT_SAMPLE_INTERVAL = .65
 SEARCH_TIMEOUT_MULTIPLIER = 5
 SEARCH_TIMEOUT_GRACE = 15
 WORKER_RETRY_JOIN = .1
@@ -114,6 +116,8 @@ class LiveWorker:
         self.sweep_active = Event()
         self.mount_reset = Event()  # 界面「重新识别」：清掉骑乘识别的去抖状态
         self.auto_done_options = False, None
+        self.auto_mark_targets = None
+        self.mount_detect_enabled = True
         self.minimap_done_targets = {}
         self.minimap_done_failed = False
         self.minimap_done_refresh = Event()
@@ -672,6 +676,8 @@ class LiveWorker:
             if not foreground or capture.client_key != previous_key:
                 sweep.reset(keep_mount=capture.client_key == previous_key)
                 sweep.auto_context = None
+            sweep.auto_targets = self.auto_mark_targets
+            sweep.mount_enabled = self.mount_detect_enabled
             sweep.publish_ocr(recording or (foreground and auto_options[0]))
             if "刷奇波识别" not in self.sampling_paused:
                 self.sample_optional("刷奇波识别", sweep.sample, start, snapshot,
@@ -699,10 +705,13 @@ class LiveWorker:
                     minimap_monitor.interrupt()
                 elif getattr(frame, "ndim", 0) == 3 and self.tracking_maps:
                     try:
-                        prepared_clean = tracker.prepared_clean if frame is tracker.prepared_frame else None
+                        same_frame = frame is tracker.prepared_frame
                         done_ids, sample_summary = minimap_monitor.step(
                             frame, fix, self.tracking_maps, self.minimap_done_targets,
-                            start, clean=prepared_clean,
+                            start,
+                            clean=tracker.prepared_clean if same_frame else None,
+                            fog=getattr(tracker, "prepared_fog", None) if same_frame else None,
+                            norm_frame=getattr(tracker, "prepared_norm", None) if same_frame else None,
                         )
                         if sample_summary is not None:
                             minimap_done_sample = sample_summary
@@ -771,6 +780,9 @@ class SweepSampler:
         self.ocr = WinOcr()
         self.context = None
         self.auto_context = None
+        self.auto_targets = None
+        self.mount_enabled = True
+        self.mount_thumb = None
         self.coverage_generation = None
         self.ocr_notice = object()
         self.mount_reported = None
@@ -807,6 +819,18 @@ class SweepSampler:
             self.auto.finish(now, next_episode=True)
             self.auto_start_fix = None
             if self.auto.pending_puzzle is None:
+                return
+        in_progress = (
+            self.auto.started is not None
+            or self.auto.pending_puzzle is not None
+            or self.auto_start_fix is not None
+        )
+        auto_targets = getattr(self, "auto_targets", None)
+        if not in_progress and auto_targets is not None:
+            anchor_fix = fix if fix is not None else (self.auto_fix[1] if fresh else None)
+            if not minimap_done.has_target_within_meters(
+                auto_targets, anchor_fix, METERS_PER_PIXEL, AUTO_GATE_METERS
+            ):
                 return
         size = client[2:]
         if now >= self.next_exp:
@@ -850,6 +874,7 @@ class SweepSampler:
         """keep_mount：只是游戏暂时失去焦点（比如点了地图软件切页签）时保留骑乘状态，不回到步行。"""
         self.active = False
         self.anchor = None
+        self.mount_thumb = None
         self.next_mount = self.next_catch = 0
         if not keep_mount:
             self.mount.reset()
@@ -884,22 +909,37 @@ class SweepSampler:
         if not isinstance(view, np.ndarray) or view.ndim != 3:
             return None
         if not self.ocr.unavailable:
+            has_stable_state = (
+                getattr(self, "mount_reported", None) is not None
+                and getattr(self.mount, "_absent", 0) == 0
+            )
+            thumb = mount_view_thumb(view) if view.size else None
+            if has_stable_state and mount_view_unchanged(getattr(self, "mount_thumb", None), thumb):
+                return MountState(bool(self.mount.state.mounted))
+            precheck = isinstance(self.ocr, WinOcr) or getattr(self, "precheck_mount_strokes", False)
             # 文字读不出（地图、菜单、过场、遮挡）就保持上一状态；形状判断误报较多，只在 OCR 不可用时用。
             for band in mount_text_bands(view, size[1]):
+                if precheck and not has_mount_text_strokes(band):
+                    continue
                 state = mount_from_text(self.ocr.recognize(band))
                 if state is not None:
+                    self.mount_thumb = thumb
                     return state
+            self.mount_thumb = None
             if not self.ocr.unavailable:
                 return None
         mx, my = mount_crop(*size)
         return detect_mount_state(view[max(0, my - y):, max(0, mx - x):], size)
 
     def sample(self, now, snapshot, fix, generation, recording=True):
+        force_mount = False
         if self.reset_request is not None and self.reset_request.is_set():
             self.reset_request.clear()
             self.mount.reset()
             self.mount_reported = None
+            self.mount_thumb = None
             self.next_mount = 0
+            force_mount = True
         if getattr(self.capture, "is_foreground", None) is False:
             self.break_coverage()
             if self.active:
@@ -910,7 +950,7 @@ class SweepSampler:
         if context != self.context:
             self.context = context
             self.reset()
-        if fix is not None and client:
+        if fix is not None and client and (force_mount or getattr(self, "mount_enabled", True)):
             self.sample_mount(now, client, generation)
         if not recording:
             self.break_coverage()
@@ -1055,7 +1095,7 @@ def main():
     parser.add_argument("--selftest", type=Path, metavar="截图目录", help="离线跟踪截图")
     args = parser.parse_args()
     if args.selftest:
-        cv2.setNumThreads(2)
+        cv2.setNumThreads(1)
         selftest(args.selftest)
         return
     try:
@@ -1097,7 +1137,7 @@ def run_window():
         setup_logging(console=sys.stderr is not None)
     except OSError as error:
         startup_error = map_error_message(f"软件目录或日志目录无法写入（{error}）")
-    cv2.setNumThreads(2)
+    cv2.setNumThreads(1)
     configure_process()
     import tkinter as tk
     from bsm.ui import MapWindow

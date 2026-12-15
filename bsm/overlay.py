@@ -20,6 +20,9 @@ from .theme import C
 TRANSPARENT, TOPMOST, TOOLWINDOW, LAYERED, NOACTIVATE = 0x20, 0x8, 0x80, 0x80000, 0x08000000
 NO_ACTIVATE_POS = 0x0010 | 0x0200  # SWP_NOACTIVATE | SWP_NOOWNERZORDER
 WARNING = "悬浮窗挡住了游戏小地图，请挪开或开启「对截屏隐身」"
+OVERLAY_MARGIN = 64
+OVERLAY_DRAW_INTERVAL = 0.25
+OVERLAY_IDLE_INTERVAL = 0.20
 
 
 def draw_lines(image, strokes, center, zoom, width, height):
@@ -127,7 +130,8 @@ class OverlayWindow:
         self.opacity = self.affinity = None
         self.wheel_delta = 0
         self.last_fix = None
-        self.draw_key = self.crop_key = self.chrome_key = None
+        self.base = self.base_qpos = None
+        self.draw_key = self.crop_key = self.chrome_key = self.toast_key = None
         self.next_draw = 0
         self.toast = None
         self.hotkey_hint_until = 0
@@ -155,6 +159,7 @@ class OverlayWindow:
         self.toast_bg = canvas.create_rectangle(0, 0, 0, 0, width=0, state="hidden")
         self.toast_text = canvas.create_text(0, 0, justify="center", state="hidden",
                                              font=("Microsoft YaHei UI", 9))
+        self.toast_key = None
 
         # Tk_MapWindow creates the native wrapper and leaves it hidden in WithdrawnState.
         version = tk.TkVersion
@@ -356,18 +361,23 @@ class OverlayWindow:
     def draw_toast(self, now, width, height):
         canvas = self.canvas
         if self.toast and now < self.toast[1]:
-            canvas.coords(self.toast_text, width / 2, height / 2)
-            canvas.itemconfigure(self.toast_text, text=self.toast[0], width=width - 24,
-                                 fill=C.TEXT, state="normal")
-            left, top, right, bottom = canvas.bbox(self.toast_text)
-            canvas.coords(self.toast_bg, left - 6, top - 4, right + 6, bottom + 4)
-            canvas.itemconfigure(self.toast_bg, fill=C.PANEL, state="normal")
-            canvas.tag_raise(self.toast_bg)
-            canvas.tag_raise(self.toast_text)
+            state_key = (self.toast[0], width, height, C.TEXT, C.PANEL)
+            if state_key != self.toast_key:
+                canvas.coords(self.toast_text, width / 2, height / 2)
+                canvas.itemconfigure(self.toast_text, text=self.toast[0], width=width - 24,
+                                     fill=C.TEXT, state="normal")
+                left, top, right, bottom = canvas.bbox(self.toast_text)
+                canvas.coords(self.toast_bg, left - 6, top - 4, right + 6, bottom + 4)
+                canvas.itemconfigure(self.toast_bg, fill=C.PANEL, state="normal")
+                canvas.tag_raise(self.toast_bg)
+                canvas.tag_raise(self.toast_text)
+                self.toast_key = state_key
         else:
             self.toast = None
-            canvas.itemconfigure(self.toast_bg, state="hidden")
-            canvas.itemconfigure(self.toast_text, state="hidden")
+            if self.toast_key is not None:
+                canvas.itemconfigure(self.toast_bg, state="hidden")
+                canvas.itemconfigure(self.toast_text, state="hidden")
+                self.toast_key = None
 
     def prepare_to_show(self):
         if not self.hwnd:
@@ -436,37 +446,60 @@ class OverlayWindow:
         region, center, heading = self.last_fix or (None, None, None)
         data = maps.get(region)
         zoom = self.settings["zoom"]
+        q_pos = (round(center[0] * zoom), round(center[1] * zoom)) if center is not None else None
         coverage_version, cells = self.coverage(region)
         spawn_version, spawn = self.spawn(region)
         borders, _, outer = self.region_layers()
-        crop_key = (region, center, zoom, width, height, id(data), revision, C.name,
-                    coverage_version, spawn_version, borders, outer)
-        key = crop_key, heading, stale
+        layer_key = (region, zoom, width, height, id(data), revision, C.name,
+                     coverage_version, spawn_version, borders, outer)
+        key = (layer_key, q_pos, heading, stale)
         if key == self.draw_key or now < self.next_draw:
             return
-        if crop_key != self.crop_key:
-            self.base = Image.new("RGBA", (width, height), C.CANVAS)
-            if data is not None:
-                crop = viewport_image(data, center, zoom, width, height, cells, C.name, region=region,
+        margin = OVERLAY_MARGIN if (data is not None and center is not None) else 0
+        reuse_base = (
+            self.base is not None
+            and layer_key == self.crop_key
+            and (
+                q_pos == self.base_qpos
+                or (
+                    margin > 0
+                    and q_pos is not None
+                    and self.base_qpos is not None
+                    and max(abs(q_pos[0] - self.base_qpos[0]), abs(q_pos[1] - self.base_qpos[1])) <= margin
+                )
+            )
+        )
+        if not reuse_base:
+            bw, bh = width + 2 * margin, height + 2 * margin
+            anchor = (q_pos[0] / zoom, q_pos[1] / zoom) if q_pos is not None else center
+            self.base = Image.new("RGBA", (bw, bh), C.CANVAS)
+            if data is not None and anchor is not None:
+                crop = viewport_image(data, anchor, zoom, bw, bh, cells, C.name, region=region,
                                       region_layers=(borders, False, outer), spawn=spawn, spawn_cache=self.spawn_cache)
                 if crop:
                     image, x, y = crop
                     self.base.paste(image, (x, y))
-                self.preset_viewport.composite(self.base, self.presets(region), center, zoom)
-                draw_lines(self.base, self.lines(region), center, zoom, width, height)
+                self.preset_viewport.composite(self.base, self.presets(region), anchor, zoom)
+                draw_lines(self.base, self.lines(region), anchor, zoom, bw, bh)
                 painter = ImageDraw.Draw(self.base)
                 for entry in self.catches(region):
-                    x, y = screen_point(entry["x"], entry["y"], center, zoom, width, height)
+                    x, y = screen_point(entry["x"], entry["y"], anchor, zoom, bw, bh)
                     painter.polygon(((x, y-6), (x+6, y), (x, y+6), (x-6, y)),
                                     fill=C.ACCENT, outline=C.CANVAS)
-                points, done = pins(region, center, zoom, width, height)
+                points, done = pins(region, anchor, zoom, bw, bh)
                 style = self.pin_style()
                 for p in points:
-                    x, y = screen_point(p.x, p.y, center, zoom, width, height)
+                    x, y = screen_point(p.x, p.y, anchor, zoom, bw, bh)
                     icon = pin(p.category, p.id in done, style)
                     self.base.alpha_composite(icon, (round(x-icon.width/2), round(y-icon.height/2)))
-            self.crop_key = crop_key
-        image = self.base.copy()
+            self.crop_key = layer_key
+            self.base_qpos = q_pos
+        if margin > 0 and q_pos is not None and self.base_qpos is not None:
+            left = margin + (q_pos[0] - self.base_qpos[0])
+            top = margin + (q_pos[1] - self.base_qpos[1])
+            image = self.base.crop((left, top, left + width, top + height))
+        else:
+            image = self.base.copy()
         if center is not None:
             marker = player_marker(heading)
             image.alpha_composite(marker, ((width-marker.width)//2, (height-marker.height)//2))
@@ -475,4 +508,5 @@ class OverlayWindow:
         self.photo = ImageTk.PhotoImage(image, master=self.window)
         self.canvas.itemconfigure(self.map_item, image=self.photo)
         self.draw_key = key
-        self.next_draw = now+.2
+        interval = OVERLAY_IDLE_INTERVAL if (self.editing or data is None) else OVERLAY_DRAW_INTERVAL
+        self.next_draw = now + interval

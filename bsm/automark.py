@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 AUTO_RADIUS = 20
+AUTO_GATE_METERS = 30.0
 EPISODE_GAP = 1.5
 FIX_MAX_AGE = 3
 HINT_AFTER = 3
@@ -27,6 +28,7 @@ CATEGORIES_BY_HINT = {
     "astraxiom": ASTRAXIOM, "puzzle_loot": PUZZLE | {"乌咪"},
     None: CHEST,
 }
+ALL_AUTO_CATEGORIES = frozenset().union(*CATEGORIES_BY_HINT.values())
 
 
 def exp_popup_region(client_w, client_h):

@@ -54,6 +54,38 @@ def mount_crop(width, height):
 # 读到就停；全部读不出再退回下面的几何判断。所有位置按画面高度算、从右边缘量，适配各种分辨率和带鱼屏。
 MOUNT_TEXT_LEFT = .45
 MOUNT_TEXT_BANDS = ((.53, .64), (.60, .71), (.66, .77), (.93, .995))
+MOUNT_THUMB_SIZE = (48, 32)
+MOUNT_FRAME_DIFF_MEAN = 2.2
+MOUNT_FRAME_DIFF_MAX = 20
+_MOUNT_STROKE_KERNEL = np.ones((7, 7), np.uint8)
+
+
+def has_mount_text_strokes(band_bgr):
+    """快速预检文字条带中是否存在高对比度亮字笔画，跳过无文字空带的 OCR。"""
+    if band_bgr is None or not band_bgr.size:
+        return False
+    gray = cv2.cvtColor(band_bgr, cv2.COLOR_BGR2GRAY)
+    local_dark = cv2.erode(gray, _MOUNT_STROKE_KERNEL)
+    strokes = (gray >= 140) & (cv2.subtract(gray, local_dark) >= 26)
+    min_row_pixels = max(3, round(gray.shape[1] * 0.015))
+    return bool(np.any(np.count_nonzero(strokes, axis=1) >= min_row_pixels))
+
+
+def mount_view_thumb(view_bgr):
+    """生成右下角骑乘文字区域的轻量灰度缩略图，供连续帧未变化跳过 OCR 使用。"""
+    if view_bgr is None or not view_bgr.size:
+        return None
+    gray = cv2.cvtColor(view_bgr, cv2.COLOR_BGR2GRAY)
+    return cv2.resize(gray, MOUNT_THUMB_SIZE, interpolation=cv2.INTER_AREA)
+
+
+def mount_view_unchanged(previous_thumb, current_thumb):
+    if (previous_thumb is None or current_thumb is None
+            or previous_thumb.shape != current_thumb.shape):
+        return False
+    diff = cv2.absdiff(previous_thumb, current_thumb)
+    return (float(diff.mean()) <= MOUNT_FRAME_DIFF_MEAN
+            and int(diff.max()) <= MOUNT_FRAME_DIFF_MAX)
 
 
 def mount_text_region(width, height):

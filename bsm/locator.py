@@ -305,7 +305,7 @@ class Tracker:
         self.last_fix_time = None
         self.confirmed_fix = self.confirmed_fix_time = None
         self.matchable = False
-        self.prepared_frame = self.prepared_clean = None
+        self.prepared_frame = self.prepared_clean = self.prepared_fog = self.prepared_norm = None
         # Provisional fixes keep global search active until it confirms a fix.
         self.provisional = False
         self.visible = None
@@ -487,7 +487,8 @@ class Tracker:
         return hit
 
     def step(self, frame, now):
-        self.prepared_frame, self.prepared_clean = frame, None
+        self.prepared_frame = frame
+        self.prepared_clean = self.prepared_fog = self.prepared_norm = None
         visible = frame is not None and minimap_visible(frame)
         interrupted = self.interrupted_anchor
         self.interrupted_anchor = None
@@ -506,6 +507,7 @@ class Tracker:
         if visible and isinstance(frame, np.ndarray):
             frame = normalized(frame)
             fog = fog_mask(frame)
+            self.prepared_norm, self.prepared_fog = frame, fog
             area = np.count_nonzero(base_mask())
             fogged = np.count_nonzero(fog) >= FOG_LIMIT * area
             if not fogged:

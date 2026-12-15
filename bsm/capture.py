@@ -72,6 +72,7 @@ if sys.platform == "win32":
     window_style = bind(user, "GetWindowLongW", c.c_long, w.HWND, c.c_int)
     visible = bind(user, "IsWindowVisible", w.BOOL, w.HWND)
     iconic = bind(user, "IsIconic", w.BOOL, w.HWND)
+    get_window_rect = bind(user, "GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
     client_rect = bind(user, "GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
     client_to_screen = bind(user, "ClientToScreen", w.BOOL, w.HWND, c.POINTER(w.POINT))
     window_from_point = bind(user, "WindowFromPoint", w.HWND, w.POINT)
@@ -314,6 +315,16 @@ def window_client(hwnd):
         return None
     if rect.right > 0 and rect.bottom > 0:
         return origin.x, origin.y, rect.right, rect.bottom
+
+
+def window_rect(hwnd):
+    if sys.platform != "win32" or not hwnd or not visible(hwnd) or iconic(hwnd):
+        return None
+    rect = w.RECT()
+    if not get_window_rect(hwnd, c.byref(rect)):
+        return None
+    width, height = rect.right - rect.left, rect.bottom - rect.top
+    return (rect.left, rect.top, width, height) if width > 0 and height > 0 else None
 
 
 def capture_roi(left, top, width, height, circle):

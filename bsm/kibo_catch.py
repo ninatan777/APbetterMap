@@ -30,10 +30,25 @@ class WinOcr:
     def __init__(self):
         self._lock = Lock()
         self._engine = None
+        self._loop = None
         self._failed = False
         self._recognize_failures = 0
         self._retry_at = 0
         self.notice = None
+
+    def _close_loop(self):
+        loop, self._loop = self._loop, None
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _run_async(self, coro):
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            loop = self._loop = asyncio.new_event_loop()
+        return loop.run_until_complete(coro)
 
     def _ensure_engine(self):
         if self._failed and monotonic() < self._retry_at:
@@ -74,6 +89,7 @@ class WinOcr:
         self.notice = notice
         self._failed = True
         self._engine = None
+        self._close_loop()
         self._retry_at = monotonic() + 30
 
     @property
@@ -105,9 +121,10 @@ class WinOcr:
                 buf = self._buffer.create_from_byte_array(bgra.tobytes())
                 bitmap, pixel_format, alpha = self._bitmap
                 with bitmap.create_copy_from_buffer(buf, pixel_format, w, h, alpha) as bmp:
-                    result = asyncio.run(self._read(engine, bmp))
+                    result = self._run_async(self._read(engine, bmp))
                 text = " ".join(line.text.replace(" ", "") for line in result.lines)
             except Exception:  # noqa: BLE001
+                self._close_loop()
                 if self._recognize_failures == 0:
                     logging.exception("Windows OCR 识别失败")
                 self._recognize_failures += 1
