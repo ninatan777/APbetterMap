@@ -22,7 +22,7 @@ from bsm.calibrate import prior_circle, prior_distance
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
 from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
-from bsm import special_kibo
+from bsm import minimap_done, special_kibo
 from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTERVAL, classify_toasts,
                          exp_popup_region, has_exp_badge, has_pickup_text, pickup_region,
                          pickup_text_band, read_exp)
@@ -114,6 +114,9 @@ class LiveWorker:
         self.sweep_active = Event()
         self.mount_reset = Event()  # 界面「重新识别」：清掉骑乘识别的去抖状态
         self.auto_done_options = False, None
+        self.minimap_done_targets = {}
+        self.minimap_done_failed = False
+        self.minimap_done_refresh = Event()
         self.special_kibo_enabled = True
         self.special_kibo_failed = False
         self.special_kibo_refresh = Event()
@@ -301,6 +304,7 @@ class LiveWorker:
         if self.map_retry.is_set():
             self.map_retry.clear()
             self.special_kibo_refresh.set()
+            self.minimap_done_refresh.set()
             maps = self.load_maps()
             self.report_missing_assets()
             if not maps and self.map_error is None:
@@ -310,6 +314,7 @@ class LiveWorker:
 
     def refresh_assets(self, message=None):
         self.special_kibo_refresh.set()
+        self.minimap_done_refresh.set()
         maps = self.load_maps()
         self.events.put(("assets_ready", message or (self.map_error if not maps else None)))
         self.report_missing_assets()
@@ -421,6 +426,9 @@ class LiveWorker:
         kibo_scaled = {}
         next_kibo_sample = 0
         kibo_enabled = None
+        minimap_monitor = minimap_done.MinimapDoneMonitor()
+        minimap_done_sample = None
+        minimap_auto_enabled = False
         capture_health = capture_api.CaptureHealth()
         while not self.stop.is_set():
             refreshed = self.reload_requested()
@@ -429,6 +437,8 @@ class LiveWorker:
                 matcher = Matcher(refreshed)
                 tracker = None
                 epoch += 1
+                minimap_monitor.clear_icon_cache()
+                minimap_monitor.reset()
             start = perf_counter()
             try:
                 while True:
@@ -436,6 +446,7 @@ class LiveWorker:
                     self.tracking_selection = generation, region
                     tracker = None
                     epoch += 1
+                    minimap_monitor.reset()
             except Empty:
                 pass
             effective = available_region(region, matcher.levels)
@@ -465,6 +476,8 @@ class LiveWorker:
                     sweep.context = None
                 else:
                     sweep.auto_context = None
+                    self.minimap_done_failed = False
+                    minimap_monitor.reset()
             if self.calibration_reset.is_set():
                 self.calibration_reset.clear()
                 try:
@@ -476,6 +489,7 @@ class LiveWorker:
                     tracker = Tracker(matcher, effective)
                     epoch += 1
                     last_frame = None
+                    minimap_monitor.reset()
                 self.events.put(("tracking_notice", message))
             while not self.manual_minimap.empty():
                 size, circle = self.manual_minimap.get_nowait()
@@ -488,6 +502,7 @@ class LiveWorker:
                     tracker = Tracker(matcher, effective)
                     epoch += 1
                     last_frame = None
+                    minimap_monitor.reset()
                 self.events.put(("tracking_notice", message))
             if self.minimap_shot.is_set():
                 self.take_minimap_shot(capture)
@@ -525,10 +540,17 @@ class LiveWorker:
                 tracker = Tracker(matcher, effective)
                 epoch += 1
                 last_frame = None
+                minimap_monitor.reset()
             if snapshot[0] != previous_window[0] or capture.client_key != previous_key:
                 kibo_monitor.reset()
                 next_kibo_sample = 0
                 kibo_sample = None
+                minimap_monitor.reset()
+            if self.minimap_done_refresh.is_set():
+                self.minimap_done_refresh.clear()
+                self.minimap_done_failed = False
+                minimap_monitor.clear_icon_cache()
+                minimap_monitor.reset()
             if snapshot != previous_window:
                 previous_window = snapshot
                 self.events.put(("roi", snapshot))
@@ -657,6 +679,38 @@ class LiveWorker:
             self.sample_optional("自动标记", sweep.sample_auto, start, snapshot,
                                  fix if located else None, generation,
                                  auto_options if foreground else (False, auto_options[1]))
+            auto_enabled = bool(auto_options[0])
+            if auto_enabled != minimap_auto_enabled:
+                minimap_auto_enabled = auto_enabled
+                minimap_monitor.reset()
+                if auto_enabled:
+                    self.minimap_done_failed = False
+                else:
+                    minimap_done_sample = None
+            overlay_blocks_minimap = bool(
+                auto_options[1] is not None
+                and (snapshot[2] is None or intersects_roi(auto_options[1], snapshot[2], margin=0))
+            )
+            if auto_enabled and not self.minimap_done_failed:
+                if not foreground:
+                    minimap_monitor.reset()
+                elif (not located or calibrating or overlay_blocks_minimap
+                      or not tracker.visible or not tracker.matchable or tracker.provisional):
+                    minimap_monitor.interrupt()
+                elif getattr(frame, "ndim", 0) == 3 and self.tracking_maps:
+                    try:
+                        prepared_clean = tracker.prepared_clean if frame is tracker.prepared_frame else None
+                        done_ids, sample_summary = minimap_monitor.step(
+                            frame, fix, self.tracking_maps, self.minimap_done_targets,
+                            start, clean=prepared_clean,
+                        )
+                        if sample_summary is not None:
+                            minimap_done_sample = sample_summary
+                        for point_id in done_ids:
+                            self.events.put(("minimap_auto_done", (generation, fix.region, point_id, start)))
+                    except Exception:
+                        self.minimap_done_failed = True
+                        logging.exception("小地图自动标记出错")
             image, visible = last_frame, tracker.visible
             health = (display_state, bool(foreground), bool(visible), bool(tracker.matchable),
                       capture.circle_source, capture_hint)
@@ -686,6 +740,14 @@ class LiveWorker:
                              "last_special_kibo_sample": None if kibo_sample is None else
                              {"age_ms": round((start - kibo_sample[0]) * 1000),
                               "hit": kibo_sample[1], "score": kibo_sample[2], "alerted": kibo_sample[3]},
+                             "minimap_auto_done_failed": self.minimap_done_failed,
+                             "last_minimap_auto_done_sample": None if minimap_done_sample is None else
+                             {"age_ms": round((start - minimap_done_sample["at"]) * 1000),
+                              "candidates": minimap_done_sample["candidates"],
+                              "present": minimap_done_sample["present"],
+                              "absent": minimap_done_sample["absent"],
+                              "inconclusive": minimap_done_sample["inconclusive"],
+                              "triggered": minimap_done_sample["triggered"]},
                              "paused_features": sorted(self.sampling_paused)},
                 recent_transitions=[
                     {"ago_ms": round((start - observed) * 1000),

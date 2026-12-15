@@ -48,7 +48,7 @@
 | 🗂️ 点位图层 | 宝箱、传送、星律、乌咪、奇波解谜、首领、奇波蛋等按类别开关，并显示当前区域完成数量。 |
 | 🔍 搜索与附近 | `Ctrl+F` 搜索名称或分类，可只在地图上显示搜索结果（如只看星辉矿）；附近列表按距离显示未完成点位。 |
 | ✅ 完成记录 | 双击、右键或快捷键 `Ctrl+Alt+D` 标记完成，`Ctrl+Z` 撤销，按 `H` 隐藏已完成。 |
-| ✨ 自动标记完成 | 识别星识经验、快捷阅读或星律拾取提示后，自动勾选 20 米内对应的宝箱、解谜、星律和阅读物。 |
+| ✨ 自动标记完成 | 识别星识经验、快捷阅读或星律拾取提示，或检测到小地图内对应点位已完成（无图标，或探索挑战右下角出现绿色对勾）时，自动勾选已完成的宝箱、解谜、挑战、乌咪、星律及阅读物。 |
 | 🧭 刷奇波扫图 | 黄色覆盖显示今天扫过的范围，自动识别步行 / 骑乘切换半径（可调 5–200 米），每天北京时间 04:00 清空；可自定义提示音。 |
 | 🛣️ 路线 | 内置预设路线；画线跟跑（带方向箭头）；保存自己的路线并在列表里随时显示；用 `APBR1:` 分享码或文件分享。 |
 | 📍 自定义标记 | 地图空白处右键添加；可用 `APBM1:` 分享码或 `.apbmarks.json` 文件分享、导入导出。 |
@@ -185,7 +185,7 @@ Most suggestions from the comment section have since shipped: region borders, JP
 | 🗂️ Marker layers | Chests, teleports, 星律, 乌咪, puzzles, bosses, eggs and more, toggled per category with per-region completion counts. |
 | 🔍 Search & nearby | `Ctrl+F` search with an option to show only the results on the map; nearby list of unfinished markers sorted by distance. |
 | ✅ Completion | Double-click, right-click or `Ctrl+Alt+D` to mark done, `Ctrl+Z` to undo, `H` to hide completed. |
-| ✨ Auto-completion | Detects in-game pickup/reading prompts and checks off the matching marker within 20 m. |
+| ✨ Auto-completion | Detects in-game pickup/reading prompts or confirmed minimap completion (missing icon, or a bottom-right green checkmark on completed challenges) to check off completed chests, puzzles, challenges, 乌咪, 星律 and readings. |
 | 🧭 Daily sweep | Yellow coverage of where you have been today; radius switches automatically between walking and riding (adjustable 5–200 m) and resets at 04:00 Beijing time; custom alert sound. |
 | 🛣️ Routes | Built-in preset routes, freehand route drawing with arrows, saved routes in a list, sharing via `APBR1:` codes or files. |
 | 📍 Custom markers | Right-click to add; share via `APBM1:` codes or `.apbmarks.json` files. |

@@ -16,6 +16,7 @@ import webbrowser
 from PIL import Image, ImageTk
 
 from .automark import AUTO_RADIUS, CATEGORIES_BY_HINT, FIX_MAX_AGE
+from .minimap_done import MINIMAP_AUTO_CATEGORIES, build_target_snapshot
 from .capture import (ENGINE_CLASSES, GameWindowPreference, ancestor, browser_window, foreground, web_browser,
                       game_window_choices, is_window, mouse_down, preferred_game_window, set_foreground,
                       show_window, suppress_startup_activation)
@@ -144,6 +145,7 @@ class MapWindow:
         self.last_hotkey_mark = self.done_flash = self.done_feedback_timer = None
         self.auto_marked = set()
         self.auto_undone = {}
+        self.minimap_feedback_batch = None
         self.auto_done_buttons = []
         self.special_kibo_buttons = {}
         self.special_kibo_until = 0
@@ -1390,6 +1392,7 @@ class MapWindow:
         self.schedule_save()
         self.rebuild_filters()
         self.dirty_layers = True
+        self.publish_minimap_done_targets()
         self.refresh_nearby()
         self.request_draw()
 
@@ -1671,6 +1674,7 @@ class MapWindow:
 
     def hidden_points_changed(self):
         self.update_poi_index(self.region)
+        self.publish_minimap_done_targets()
         self.select_point(None)
         self.refresh_extras()
         self.last_nearby = float("-inf")
@@ -1889,6 +1893,40 @@ class MapWindow:
         self.last_hotkey_mark = now, self.undo_stack[-1], point
         self.show_done_feedback(f"✓ 自动标记：{point.name}（{distance:.0f} 米）", now, point)
 
+    def mark_minimap_auto_done(self, generation, region, point_id, sampled):
+        now = perf_counter()
+        if (not self.store.data["auto_done"] or generation != self.generation
+                or region != self.region or now - sampled > FIX_MAX_AGE):
+            return False
+        index = self.pois.get(region)
+        if index is None or point_id in self.store.hidden(region):
+            return False
+        excluded = self.done | self.auto_undone.get(region, set())
+        if point_id in excluded:
+            return False
+        point = next((p for p in index.points if p.id == point_id), None)
+        if (point is None or point.category not in MINIMAP_AUTO_CATEGORIES
+                or not enabled(point.category, self.store.data["filters"])):
+            return False
+        self.toggle_completion(point)
+        self.auto_marked.add((region, point.id))
+        self.last_hotkey_mark = now, self.undo_stack[-1], point
+        batch = getattr(self, "minimap_feedback_batch", None)
+        if batch is not None and batch[1] == region and now - batch[0] <= 0.8:
+            points = [*batch[2], point]
+            self.minimap_feedback_batch = batch[0], region, points
+            message = f"✓ 自动标记：{points[0].name} 等 {len(points)} 处"
+        else:
+            self.minimap_feedback_batch = now, region, [point]
+            meters = METERS_PER_PIXEL.get(region)
+            if self.fix is not None and self.fix.region == region and meters is not None:
+                distance = math.hypot(point.x - self.fix.x, point.y - self.fix.y) * meters
+                message = f"✓ 自动标记：{point.name}（{distance:.0f} 米）"
+            else:
+                message = f"✓ 自动标记：{point.name}"
+        self.show_done_feedback(message, now, point)
+        return True
+
     def remember_auto_undo(self, region, point_id):
         if (region, point_id) in getattr(self, "auto_marked", ()):
             self.auto_undone.setdefault(region, set()).add(point_id)
@@ -1904,6 +1942,7 @@ class MapWindow:
             if change is entry:
                 del self.undo_stack[index]
                 self.last_hotkey_mark = None
+                self.minimap_feedback_batch = None
                 self.store.set_done(self.region, point.id, False)
                 self.remember_auto_undo(self.region, point.id)
                 self.schedule_save()
@@ -1925,6 +1964,7 @@ class MapWindow:
 
     def clear_done_feedback(self):
         self.done_feedback_timer = None
+        self.minimap_feedback_batch = None
         self.done_feedback.set("")
         self.done_flash = None
         self.request_draw()
@@ -1960,6 +2000,7 @@ class MapWindow:
             self.tracking_notice(f"保存失败：{error}")
             return "break"
         self.undo_stack.pop()
+        self.minimap_feedback_batch = None
         if not was_done:
             self.remember_auto_undo(region, point_id)
         index = self.pois.get(region)
@@ -2012,6 +2053,7 @@ class MapWindow:
     def refresh_completion(self, hide_selected):
         self.overlay_revision += 1
         self.lan_dirty = True
+        self.publish_minimap_done_targets()
         self.update_undo_button()
         self.select_point(None if hide_selected and self.hide_done.get() else self.selected)
         self.rebuild_filters()
@@ -3261,6 +3303,7 @@ class MapWindow:
 
     def add_auto_done_button(self, parent, background=None):
         button = Pill(parent, self.toggle_auto_done, compact=True, background=background)
+        button.tip = "识别拾取提示或检测小地图完成状态（无图标 / 挑战右下角绿勾），自动标记宝箱/解谜/挑战/乌咪/星律"
         self.auto_done_buttons.append(button)
         button.update_label(AUTO_DONE_LABEL, self.store.data["auto_done"])
         return button
@@ -3277,6 +3320,25 @@ class MapWindow:
         for button in self.auto_done_buttons:
             button.update_label(AUTO_DONE_LABEL, active)
         self.publish_auto_done_options()
+        self.publish_minimap_done_targets()
+
+    def publish_minimap_done_targets(self):
+        worker = getattr(self, "worker", None)
+        store = getattr(self, "store", None)
+        if worker is None or store is None:
+            return
+        pois = getattr(self, "pois", None) or {}
+        done_by_region = {region: store.done(region) for region in pois}
+        hidden_by_region = {region: store.hidden(region) for region in pois}
+        undone = getattr(self, "auto_undone", None) or {}
+        worker.minimap_done_targets = build_target_snapshot(
+            pois,
+            store.data.get("filters", {}),
+            done_by_region,
+            undone,
+            hidden_by_region,
+            auto_enabled=bool(store.data.get("auto_done", True)),
+        )
 
     def toggle_special_kibo(self, key):
         self.store.data[key] = not self.store.data[key]
@@ -4324,6 +4386,9 @@ class MapWindow:
                 elif event == "assets_ready":
                     clear_tiles()
                     clear_region_render_cache()
+                    refresh = getattr(self.worker, "minimap_done_refresh", None)
+                    if refresh is not None:
+                        refresh.set()
                     self.map_cache = self.sweep_draw_key = None
                     self.overlay_revision += 1
                     if payload:
@@ -4377,6 +4442,7 @@ class MapWindow:
                     self.pois = {}
                     for region in payload:
                         self.update_poi_index(region)
+                    self.publish_minimap_done_targets()
                     self.refresh_extras()
                     self.dirty_layers = True
                     self.request_draw()
@@ -4440,6 +4506,8 @@ class MapWindow:
                     self.record_catch(*payload)
                 elif event == "auto_done":
                     self.mark_auto_done(*payload)
+                elif event == "minimap_auto_done":
+                    self.mark_minimap_auto_done(*payload)
                 elif event == "frame":
                     generation, fix, state, elapsed, fps, heading = payload
                     if generation != self.generation:
