@@ -415,9 +415,9 @@ class VisionHotspotOptimizationTests(unittest.TestCase):
         import inspect
         self.assertIn("cv2.setNumThreads(1)", inspect.getsource(app.main))
         self.assertIn("cv2.setNumThreads(1)", inspect.getsource(app.run_window))
-        self.assertAlmostEqual(md.SAMPLE_INTERVAL, 0.40)
-        self.assertEqual(md.CONFIRM_FRAMES, 4)
-        self.assertAlmostEqual(md.CONFIRM_SPAN, 1.20)
+        self.assertAlmostEqual(md.SAMPLE_INTERVAL, 0.25)
+        self.assertEqual(md.CONFIRM_FRAMES, 3)
+        self.assertAlmostEqual(md.CONFIRM_SPAN, 0.50)
 
         fmap = tmd._make_textured_map(seed=64)
         fix = Fix("xysg", 880.0, 820.0, 1.74, 0.88, 0.2)
@@ -457,9 +457,9 @@ class VisionHotspotOptimizationTests(unittest.TestCase):
         self.assertEqual(summary0["present"], 1)
 
         with patch.object(md, "prepare_minimap_frame", wraps=md.prepare_minimap_frame) as prep_spy:
-            for step in range(1, 10):
+            for step in range(1, 5):
                 ids, summary = mon.step(
-                    live, fix, {"xysg": fmap}, targets, step * 0.40,
+                    live, fix, {"xysg": fmap}, targets, step * 0.25,
                     clean=tracker.prepared_clean,
                     fog=tracker.prepared_fog,
                     norm_frame=tracker.prepared_norm,

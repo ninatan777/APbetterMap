@@ -1,5 +1,5 @@
 """通过对比游戏实时小地图与干净参考底图，保守确认已探索的目标点位（无图标，或探索挑战右下角出现绿色对勾）。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
 from pathlib import Path
@@ -22,6 +22,9 @@ MINIMAP_AUTO_CATEGORIES = frozenset({
     "星律",
 })
 CHALLENGE_CATEGORIES = frozenset({"探索挑战", "挑战"})
+PLAYABLE_MARKER = ":playable:"
+PLAYABLE_CHALLENGE_PARENT_CATEGORIES = frozenset({"探索挑战", "挑战", "场景玩法"})
+PLAYABLE_PARENT_MAX_MM = 32.0
 
 MINIMAP_GAME_ICONS = {
     "宝箱": "mapnode_firstchest",
@@ -35,18 +38,23 @@ MINIMAP_GAME_ICONS = {
     "星律": "mapnode_oculus",
 }
 
-MIN_FIX_SCORE = 0.57
+MIN_FIX_SCORE = 0.47
+STRICT_FIX_SCORE = 0.57
+LOW_SCORE_MAX_INLIER_MAE = 6.5
 MIN_SCALE = 1.10
 MAX_SCALE = 2.60
 
-# 安全观测环：避开中心玩家箭头/光晕（r >= 48）与外环边缘（r <= 96，留足图标搜索补丁余量）。
-MIN_SAFE_RADIUS = 48.0
-MAX_SAFE_RADIUS = 96.0
-SEARCH_RADIUS = 13
+# 安全观测环：避开中心玩家箭头（r >= 38）与外圈半透明羽化带（r <= 88，保证补丁全落在 r <= 100 实心底图内）。
+MIN_SAFE_RADIUS = 38.0
+MAX_SAFE_RADIUS = 88.0
+SEARCH_RADIUS = 9
+CHALLENGE_SEARCH_RADIUS = 13
 BOX_HALF = 3
 SAFE_CHECK_RADIUS = SEARCH_RADIUS + BOX_HALF
-MAX_LOCAL_SHIFT = 2
-WORK_HALF = SAFE_CHECK_RADIUS + MAX_LOCAL_SHIFT + 2
+BIAS_OUTER_RADIUS = 16
+LOCAL_BIAS_MAX = 18.0
+MAX_LOCAL_SHIFT = 3
+WORK_HALF = BIAS_OUTER_RADIUS + MAX_LOCAL_SHIFT + 2
 
 # 整帧光度拟合参数
 PHOTOMETRIC_PRIOR = 25.0
@@ -54,14 +62,17 @@ MIN_TERRAIN_PIXELS = 3600
 MIN_INLIER_FRACTION = 0.55
 MAX_FRAME_INLIER_MAE = 15.0
 MAX_FRAME_MEDIAN_ERR = 18.0
+FOV_CONE_MODEL_MAX_ALPHA = 0.35
+FOV_CONE_MODEL_MAX_MED_ERR = 8.0
 
 # 多帧确认状态机参数
-SAMPLE_INTERVAL = 0.40
-CONFIRM_FRAMES = 4
-CONFIRM_SPAN = 1.20
-PRESENT_COOLDOWN = 5.0
+SAMPLE_INTERVAL = 0.25
+CONFIRM_FRAMES = 3
+CONFIRM_SPAN = 0.50
+PRESENT_COOLDOWN = 1.2
 STALE_GAP = 3.5
 RETRIGGER_COOLDOWN = 5.0
+SCALE_REPROBE_INTERVAL = 8.0
 
 # 游戏图标缩放模板尺寸（对应 310x290 归一化小地图尺度）
 TEMPLATE_SIZES = (16, 20, 24, 28)
@@ -86,20 +97,40 @@ _LOCAL_SHIFTS = tuple(
     (dx, dy)
     for dy in range(-MAX_LOCAL_SHIFT, MAX_LOCAL_SHIFT + 1)
     for dx in range(-MAX_LOCAL_SHIFT, MAX_LOCAL_SHIFT + 1)
-    if dx * dx + dy * dy <= MAX_LOCAL_SHIFT * MAX_LOCAL_SHIFT * 2
+    if dx * dx + dy * dy <= MAX_LOCAL_SHIFT * MAX_LOCAL_SHIFT + 2
 )
 _LOCAL_SHIFTS_SET = frozenset(_LOCAL_SHIFTS)
-_COARSE_SHIFTS = ((0, 0), (-2, 0), (2, 0), (0, -2), (0, 2))
+_COARSE_SHIFTS = (
+    (0, 0), (-2, 0), (2, 0), (0, -2), (0, 2),
+    (-2, -2), (2, -2), (-2, 2), (2, 2),
+)
+
+_MINIMAP_Y, _MINIMAP_X = np.ogrid[:FRAME_SIZE[1], :FRAME_SIZE[0]]
+_MINIMAP_DX = (_MINIMAP_X - CENTER[0]).astype(np.float32)
+_MINIMAP_DY = (_MINIMAP_Y - CENTER[1]).astype(np.float32)
+_MINIMAP_R = np.hypot(_MINIMAP_DX, _MINIMAP_DY).astype(np.float32)
+_MINIMAP_R_INT = np.clip(np.rint(_MINIMAP_R).astype(np.int32), 0, 180)
+_MINIMAP_ANG = (
+    np.degrees(np.arctan2(_MINIMAP_DY, _MINIMAP_DX)) % 360.0
+).astype(np.float32)
+_FOV_ANG_1DEG = (np.floor(_MINIMAP_ANG).astype(np.int32) % 360)
+_FOV_BIN_DEG = 5.0
+_FOV_N_BINS = 72
+_FOV_ANG_BIN = (np.floor(_MINIMAP_ANG / _FOV_BIN_DEG).astype(np.int32) % _FOV_N_BINS)
+_FOV_RING = (_MINIMAP_R >= 26.0) & (_MINIMAP_R <= 78.0)
+
+_BIAS_Y, _BIAS_X = np.ogrid[-BIAS_OUTER_RADIUS:BIAS_OUTER_RADIUS + 1,
+                            -BIAS_OUTER_RADIUS:BIAS_OUTER_RADIUS + 1]
+_BIAS_R2 = _BIAS_X * _BIAS_X + _BIAS_Y * _BIAS_Y
+_BIAS_RING_MASK = (_BIAS_R2 >= (SEARCH_RADIUS + 1) ** 2) & (_BIAS_R2 <= BIAS_OUTER_RADIUS ** 2)
 
 
 @lru_cache(maxsize=1)
 def safe_live_mask():
-    """实时小地图允许补丁落入的有效像素区：避开中心箭头内圈、外环及左上/左下 HUD 按钮（含 4px 边缘余量）。"""
-    y, x = np.ogrid[:FRAME_SIZE[1], :FRAME_SIZE[0]]
-    r2 = (x - CENTER[0]) ** 2 + (y - CENTER[1]) ** 2
-    mask = (r2 <= 113 ** 2) & (r2 >= 32 ** 2)
-    mask &= ~((x < 65) & (y < 116))
-    mask &= ~((x < 67) & (y > 212))
+    """实时小地图允许补丁落入的有效像素区：避开中心箭头（r<26）、外圈半透明羽化带（r>100）及左上/左下 HUD 按钮。"""
+    mask = (_MINIMAP_R <= 100.0) & (_MINIMAP_R >= 26.0)
+    mask &= ~((_MINIMAP_X < 65) & (_MINIMAP_Y < 116))
+    mask &= ~((_MINIMAP_X < 67) & (_MINIMAP_Y > 212))
     return mask
 
 
@@ -108,6 +139,24 @@ def _disc_mask(half, radius):
     size = 2 * half + 1
     y, x = np.ogrid[:size, :size]
     return (x - half) ** 2 + (y - half) ** 2 <= radius ** 2
+
+
+_SEARCH_DISC = _disc_mask(SEARCH_RADIUS, SEARCH_RADIUS)
+_BOX7_MASK_COUNT = cv2.boxFilter(
+    _SEARCH_DISC.astype(np.float32), -1, (7, 7), normalize=False, borderType=cv2.BORDER_CONSTANT
+)
+_BOX7_INV_COUNT = np.where(
+    _SEARCH_DISC & (_BOX7_MASK_COUNT >= 16.0),
+    1.0 / np.maximum(_BOX7_MASK_COUNT, 1.0),
+    0.0,
+).astype(np.float32)
+
+
+def _masked_box7_peak(arr_center):
+    """仅在 SEARCH_RADIUS 圆盘内做 7x7 掩码滑窗均值，彻底杜绝 r>=10 邻近图标向内泄漏。"""
+    masked = np.where(_SEARCH_DISC, arr_center, 0.0).astype(np.float32)
+    sums = cv2.boxFilter(masked, -1, (7, 7), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    return float((sums * _BOX7_INV_COUNT)[_SEARCH_DISC].max())
 
 
 @lru_cache(maxsize=4)
@@ -141,8 +190,9 @@ class Observation:
 class RegionTargets:
     """线程安全的单区域只读候选点空间索引。"""
 
-    def __init__(self, points):
+    def __init__(self, points, playable_parents=None):
         self.points = tuple(points)
+        self.playable_parents = dict(playable_parents) if playable_parents else {}
         buckets = {}
         for point in self.points:
             key = math.floor(point.x / CELL), math.floor(point.y / CELL)
@@ -161,6 +211,13 @@ class RegionTargets:
                     if abs(point.x - x) <= radius and abs(point.y - y) <= radius:
                         result.append(point)
         return result
+
+
+def playable_parent_id(point_id):
+    """若点位 ID 形如 `<parent>:playable:<...>`，返回父级玩法/挑战 ID，否则返回 None。"""
+    if isinstance(point_id, str) and PLAYABLE_MARKER in point_id:
+        return point_id.split(PLAYABLE_MARKER, 1)[0]
+    return None
 
 
 def is_eligible_point(point, filters, done=(), hidden=(), auto_undone=(),
@@ -196,7 +253,22 @@ def build_target_snapshot(pois, filters, done_by_region, auto_undone_by_region=N
             if is_eligible_point(point, filters_copy, done, hidden, undone, categories)
         ]
         if eligible:
-            snapshot[region] = RegionTargets(eligible)
+            # 为 `<parent>:playable:<...>` 玩法/挑战奖励宝箱记录父级挑战/场景玩法原点（即便父级隐藏或已完成），
+            # 以便在小地图上直接核验父级探索挑战图标是否已出现绿色对勾。
+            by_id = None
+            playable_parents = {}
+            for point in eligible:
+                if point.category in CHALLENGE_CATEGORIES:
+                    continue
+                parent_id = playable_parent_id(point.id)
+                if parent_id is None:
+                    continue
+                if by_id is None:
+                    by_id = {p.id: p for p in index.points}
+                parent = by_id.get(parent_id)
+                if parent is not None and parent.category in PLAYABLE_CHALLENGE_PARENT_CATEGORIES:
+                    playable_parents[point.id] = (parent.x, parent.y)
+            snapshot[region] = RegionTargets(eligible, playable_parents=playable_parents)
     return snapshot
 
 
@@ -459,14 +531,21 @@ def _glyph_highlight_mask(bgr_float, *, relaxed=False):
     low = np.minimum(np.minimum(b, g), r)
     high = np.maximum(np.maximum(b, g), r)
     spread = high - low
+    green_dom = (g >= r) & (g >= b)
     if relaxed:
         white = low > 188.0
         gold = (r > 188.0) & (g > 128.0) & (b < 156.0)
-        vivid = (high >= 128.0) & (spread >= 78.0) & (spread >= 0.48 * high)
+        vivid = (
+            (high >= 128.0) & (spread >= 78.0) & (spread >= 0.48 * high)
+            & ((~green_dom) | (g >= 180.0))
+        )
     else:
         white = low > 205.0
         gold = (r > 205.0) & (g > 145.0) & (b < 140.0)
-        vivid = (high >= 145.0) & (spread >= 95.0) & (spread >= 0.55 * high)
+        vivid = (
+            (high >= 145.0) & (spread >= 95.0) & (spread >= 0.55 * high)
+            & ((~green_dom) | (g >= 195.0))
+        )
     return (white | gold | vivid).astype(np.uint8)
 
 
@@ -479,6 +558,254 @@ class PreparedMinimapFrame:
     valid_live: np.ndarray
     ref_covered: np.ndarray
     inlier_mae: float
+    fov_cone: np.ndarray | None = None
+
+
+def _detect_fov_cone_mask(live_blur_u8, pred_blur_u8, terrain_mask):
+    """按 5° 角向亮度残差剖面检测游戏小地图上的半透明白色视角扇形（~90°），避免污染光度拟合或误触 present 冷却。"""
+    ring_s = (_FOV_RING & terrain_mask)[::2, ::2]
+    if int(np.count_nonzero(ring_s)) < 500:
+        return None
+    bins_s = _FOV_ANG_BIN[::2, ::2][ring_s]
+    l_s = live_blur_u8[::2, ::2][ring_s].astype(np.float32)
+    p_s = pred_blur_u8[::2, ::2][ring_s].astype(np.float32)
+    diff_lum = np.clip((l_s - p_s).mean(axis=1), -25.0, 45.0)
+    counts = np.bincount(bins_s, minlength=_FOV_N_BINS)
+    sums = np.bincount(bins_s, weights=diff_lum, minlength=_FOV_N_BINS)
+    valid = counts >= 4
+    if int(np.count_nonzero(valid)) < 36:
+        return None
+    bin_vals = np.where(valid, sums / np.maximum(counts, 1), np.nan)
+
+    win = 18  # 18 * 5° = 90°
+    best_start = -1
+    best_excess = 0.0
+    best_bg = 0.0
+    for start in range(_FOV_N_BINS):
+        w_idx = [(start + k) % _FOV_N_BINS for k in range(win)]
+        r_idx = [(start + k) % _FOV_N_BINS for k in range(win, _FOV_N_BINS)]
+        wv = bin_vals[w_idx]
+        rv = bin_vals[r_idx]
+        wv = wv[np.isfinite(wv)]
+        rv = rv[np.isfinite(rv)]
+        if len(wv) < 12 or len(rv) < 20:
+            continue
+        bg = float(np.median(rv))
+        excess = float(np.mean(wv) - bg)
+        if int(np.count_nonzero(wv >= bg + 5.5)) >= 12 and excess > best_excess:
+            best_excess = excess
+            best_start = start
+            best_bg = bg
+
+    if best_start < 0 or best_excess < 7.5:
+        return None
+
+    # 从最佳 90° 窗内最亮核心向两侧收敛/扩展至真实扇形边缘（允许跨越最多 1 个缺失角向槽）
+    thresh = best_bg + 5.5
+    win_indices = [(best_start + k) % _FOV_N_BINS for k in range(win)]
+    seed_offset = max(
+        range(win),
+        key=lambda k: bin_vals[win_indices[k]] if np.isfinite(bin_vals[win_indices[k]]) else -1e9,
+    )
+    seed = win_indices[seed_offset]
+
+    def walk(direction):
+        cur = seed
+        last_hit = seed
+        nan_gap = 0
+        for _ in range(18):
+            nxt = (cur + direction) % _FOV_N_BINS
+            val = bin_vals[nxt]
+            if not np.isfinite(val):
+                nan_gap += 1
+                if nan_gap > 1:
+                    break
+                cur = nxt
+            elif val >= thresh:
+                nan_gap = 0
+                cur = nxt
+                last_hit = nxt
+            else:
+                break
+        return last_hit
+
+    lo = walk(-1)
+    hi = walk(1)
+    start_deg = (lo * _FOV_BIN_DEG - 3.0) % 360.0
+    end_deg = ((hi + 1) * _FOV_BIN_DEG + 3.0) % 360.0
+    if start_deg < end_deg:
+        in_ang = (_MINIMAP_ANG >= start_deg) & (_MINIMAP_ANG <= end_deg)
+    else:
+        in_ang = (_MINIMAP_ANG >= start_deg) | (_MINIMAP_ANG <= end_deg)
+    return in_ang & (_MINIMAP_R <= 104.0)
+
+
+def _fit_fov_cone_alpha(live_blur_u8, pred_blur_u8, terrain_mask, fov_cone):
+    """拟合游戏半透明白色视角扇形的全局可分离 alpha 场 alpha(r, theta) = alpha_r(r) * w_edge(x, y)。
+
+    仅使用 2 条射线边界与 1 条单调递减径向中值曲线（约 10 个全局自由度），绝不会吸收局部图标；
+    若扇形过强（alpha > FOV_CONE_MODEL_MAX_ALPHA）或拟合残差超标则返回 None，回退为保守 fov_cone 遮挡。
+    """
+    cone_m = terrain_mask & fov_cone & (_MINIMAP_R >= 28.0) & (_MINIMAP_R <= 75.0)
+    if int(np.count_nonzero(cone_m)) < 300:
+        return None
+    roi_m = terrain_mask & (_MINIMAP_R >= 26.0) & (_MINIMAP_R <= 104.0)
+    l_f = live_blur_u8[roi_m].astype(np.float32)
+    p_f = pred_blur_u8[roi_m].astype(np.float32)
+    a_vals = np.clip(((l_f - p_f) / np.maximum(36.0, 255.0 - p_f)).mean(axis=1), -0.15, 0.55)
+
+    present_deg = np.bincount(_FOV_ANG_1DEG[cone_m], minlength=360) > 0
+    if present_deg.all() or not present_deg.any():
+        return None
+    idx_true = np.flatnonzero(present_deg)
+    diffs = np.diff(np.r_[idx_true, idx_true[0] + 360])
+    gap_i = int(np.argmax(diffs))
+    rough_lo = float(idx_true[(gap_i + 1) % len(idx_true)])
+    rough_hi = float(idx_true[gap_i])
+    rough_span = (rough_hi - rough_lo) % 360.0
+    if not (35.0 <= rough_span <= 160.0):
+        return None
+
+    # 内缩 12° 取扇形核心区，按 4px 径向分箱中值拟合单调递减 alpha_r(r)
+    roi_r = _MINIMAP_R[roi_m]
+    roi_ang = _MINIMAP_ANG[roi_m]
+    core_lo = (rough_lo + 12.0) % 360.0
+    core_hi = (rough_hi - 12.0) % 360.0
+    in_core = (
+        (roi_ang >= core_lo) & (roi_ang <= core_hi)
+        if core_lo < core_hi
+        else (roi_ang >= core_lo) | (roi_ang <= core_hi)
+    )
+    cr = roi_r[in_core]
+    ca = a_vals[in_core]
+    r_bin = ((cr - 26.0) * 0.25).astype(np.int32)
+    r_centers, r_meds = [], []
+    for b in range(19):
+        vals = ca[r_bin == b]
+        if len(vals) >= 15:
+            r_centers.append(26.0 + b * 4.0 + 2.0)
+            r_meds.append(max(0.0, float(np.median(vals))))
+    if len(r_centers) < 5:
+        return None
+    r_meds_arr = np.maximum.accumulate(np.array(r_meds, dtype=np.float32)[::-1])[::-1]
+    alpha_r = np.interp(
+        np.arange(181, dtype=np.float32), r_centers, r_meds_arr,
+        left=float(r_meds_arr[0]), right=0.0,
+    ).astype(np.float32)
+    alpha_r[105:] = 0.0
+    alpha_peak = float(alpha_r[32:45].max())
+    if not (0.04 <= alpha_peak <= FOV_CONE_MODEL_MAX_ALPHA):
+        return None
+
+    # 仅在粗边界两侧 [-12°, +24°] 窗口内做 1° 分箱中值精定位 50% 过渡射线角度
+    in_band = (roi_r >= 30.0) & (roi_r <= 70.0)
+    b_ang = _FOV_ANG_1DEG[roi_m][in_band]
+    b_r = np.clip(np.rint(roi_r[in_band]).astype(np.int32), 0, 180)
+    b_norm = a_vals[in_band] / np.maximum(0.04, alpha_r[b_r])
+
+    def refine_edge(approx_deg, inward_sign):
+        degs = [int(round(approx_deg + k * inward_sign)) % 360 for k in range(-12, 24)]
+        deg_set = np.zeros(360, dtype=bool)
+        deg_set[degs] = True
+        near = deg_set[b_ang]
+        na = b_ang[near]
+        nv = b_norm[near]
+        pts = []
+        for k, d in zip(range(-12, 24), degs):
+            sel = nv[na == d]
+            if len(sel) >= 4:
+                pts.append((k, float(np.median(sel))))
+        for i in range(len(pts) - 1):
+            k0, v0 = pts[i]
+            k1, v1 = pts[i + 1]
+            if v0 < 0.5 <= v1 and (k1 - k0) <= 5:
+                frac = (0.5 - v0) / max(1e-3, v1 - v0)
+                return (approx_deg + (k0 + frac * (k1 - k0)) * inward_sign) % 360.0
+        return approx_deg
+
+    edge_lo = refine_edge(rough_lo, +1)
+    edge_hi = refine_edge(rough_hi, -1)
+    span = (edge_hi - edge_lo) % 360.0
+    if not (50.0 <= span <= 130.0):
+        return None
+
+    t_lo = math.radians(edge_lo)
+    t_hi = math.radians(edge_hi)
+    d_lo = -math.sin(t_lo) * _MINIMAP_DX + math.cos(t_lo) * _MINIMAP_DY
+    d_hi = math.sin(t_hi) * _MINIMAP_DX - math.cos(t_hi) * _MINIMAP_DY
+    w_edge = np.clip(np.minimum(d_lo, d_hi) / 3.0 + 0.5, 0.0, 1.0).astype(np.float32)
+    alpha_2d = np.clip(alpha_r[_MINIMAP_R_INT] * w_edge, 0.0, FOV_CONE_MODEL_MAX_ALPHA)
+
+    lc = live_blur_u8[cone_m].astype(np.float32)
+    pc = pred_blur_u8[cone_m].astype(np.float32)
+    ac = alpha_2d[cone_m, None]
+    post_med = float(np.median(np.abs(lc - (pc * (1.0 - ac) + 255.0 * ac)).max(axis=1)))
+    if post_med > FOV_CONE_MODEL_MAX_MED_ERR:
+        return None
+    return alpha_2d
+
+
+def _blend_white_alpha(image_u8, alpha_2d):
+    a = alpha_2d[:, :, None]
+    return np.clip(
+        np.rint(image_u8.astype(np.float32) * (1.0 - a) + 255.0 * a), 0.0, 255.0
+    ).astype(np.uint8)
+
+
+def _photometric_lut(scales, offsets):
+    ramp = np.arange(256, dtype=np.float32)[:, None]
+    return np.clip(
+        np.rint(ramp * scales.reshape(1, 3) + offsets.reshape(1, 3)), 0.0, 255.0
+    ).astype(np.uint8).reshape(1, 256, 3)
+
+
+def _refine_scale_for_frame(live_raw, fix, map_data, *, clean=None, fog=None):
+    """在 fix.scale 邻域内按光度内点 MAE 极小值做粗到精比例校准，修正宽搜索 0.06 步长或骑乘缩放偏差。"""
+    if live_raw is None or fix is None or map_data is None:
+        return fix.scale
+    if fog is None or fog.shape != FRAME_SIZE[::-1]:
+        fog = fog_mask(live_raw)
+    if clean is not None and clean.shape == FRAME_SIZE[::-1]:
+        clean_terrain = clean > 0
+    else:
+        clean_terrain = clean_mask(live_raw, fog) > 0
+    safe_mask = safe_live_mask()
+    live_blur_u8 = cv2.GaussianBlur(live_raw, (3, 3), 0.8)
+
+    def eval_scale(cand_scale):
+        if not (MIN_SCALE <= cand_scale <= MAX_SCALE):
+            return None
+        cfix = replace(fix, scale=cand_scale)
+        ref_raw, ref_cov = warp_reference_minimap(map_data, cfix)
+        if ref_raw is None or ref_cov is None:
+            return None
+        terrain_mask = clean_terrain & (ref_cov == 255) & safe_mask
+        ref_blur_u8 = cv2.GaussianBlur(ref_raw, (3, 3), 0.8)
+        model = fit_photometric_model(live_blur_u8, ref_blur_u8, terrain_mask)
+        return model[2] if model is not None else None
+
+    base_mae = eval_scale(fix.scale)
+    best_scale = fix.scale
+    best_mae = base_mae if base_mae is not None else math.inf
+
+    for ds in (-0.30, -0.24, -0.18, -0.12, -0.06, 0.06, 0.12, 0.18, 0.24):
+        cand = round(fix.scale + ds, 3)
+        mae = eval_scale(cand)
+        if mae is not None and mae < best_mae:
+            best_mae, best_scale = mae, cand
+
+    center_s = best_scale
+    for ds in (-0.03, -0.015, 0.015, 0.03):
+        cand = round(center_s + ds, 3)
+        mae = eval_scale(cand)
+        if mae is not None and mae < best_mae:
+            best_mae, best_scale = mae, cand
+
+    if base_mae is None:
+        return best_scale if math.isfinite(best_mae) else fix.scale
+    if best_mae <= base_mae - 0.30:
+        return best_scale
+    return fix.scale
 
 
 def prepare_minimap_frame(frame, fix, map_data, *, clean=None, fog=None, norm_frame=None):
@@ -498,7 +825,8 @@ def prepare_minimap_frame(frame, fix, map_data, *, clean=None, fog=None, norm_fr
     else:
         clean_terrain = clean_mask(live_raw, fog) > 0
     ref_covered = ref_cov == 255
-    terrain_mask = clean_terrain & ref_covered & safe_live_mask()
+    safe_mask = safe_live_mask()
+    terrain_mask = clean_terrain & ref_covered & safe_mask
 
     # 使用 uint8 AVX2 高斯模糊 + cv2.LUT 查表完成整帧光度映射，避免整帧 float32 临时大数组分配
     live_blur_u8 = cv2.GaussianBlur(live_raw, (3, 3), 0.8)
@@ -508,13 +836,32 @@ def prepare_minimap_frame(frame, fix, map_data, *, clean=None, fog=None, norm_fr
         return None
 
     scales, offsets, inlier_mae = model
-    ramp = np.arange(256, dtype=np.float32)[:, None]
-    lut = np.clip(
-        np.rint(ramp * scales.reshape(1, 3) + offsets.reshape(1, 3)), 0.0, 255.0
-    ).astype(np.uint8).reshape(1, 256, 3)
-    pred_raw = cv2.LUT(ref_raw, lut)
+    lut = _photometric_lut(scales, offsets)
     pred_blur_u8 = cv2.LUT(ref_blur_u8, lut)
-    valid_live = safe_live_mask() & (fog == 0)
+
+    # 检测半透明白色视角扇形；若存在则剔除扇形像素后重拟合，消除全图 +4..+5 亮度偏置
+    fov_cone = _detect_fov_cone_mask(live_blur_u8, pred_blur_u8, terrain_mask)
+    if fov_cone is not None:
+        refit = fit_photometric_model(live_blur_u8, ref_blur_u8, terrain_mask & (~fov_cone))
+        if refit is not None:
+            scales, offsets, inlier_mae = refit
+            lut = _photometric_lut(scales, offsets)
+            pred_blur_u8 = cv2.LUT(ref_blur_u8, lut)
+
+    # 低匹配分数帧（如草地/海岸等低纹理区 0.47 <= score < 0.57）要求更严格的整帧光度内点误差，防错位误消
+    if fix.score < STRICT_FIX_SCORE and inlier_mae > LOW_SCORE_MAX_INLIER_MAE:
+        return None
+
+    pred_raw = cv2.LUT(ref_raw, lut)
+    # 若视角扇形符合游戏常规半透明白色渐变模型且拟合精确，则前向叠入参考底图，直接支持扇形内及边界处识别
+    if fov_cone is not None:
+        cone_alpha = _fit_fov_cone_alpha(live_blur_u8, pred_blur_u8, terrain_mask, fov_cone)
+        if cone_alpha is not None:
+            pred_blur_u8 = _blend_white_alpha(pred_blur_u8, cone_alpha)
+            pred_raw = _blend_white_alpha(pred_raw, cone_alpha)
+            fov_cone = None
+
+    valid_live = safe_mask & (fog == 0)
     return PreparedMinimapFrame(
         live_raw=live_raw,
         live_smooth=live_blur_u8,
@@ -523,6 +870,7 @@ def prepare_minimap_frame(frame, fix, map_data, *, clean=None, fog=None, norm_fr
         valid_live=valid_live,
         ref_covered=ref_covered,
         inlier_mae=inlier_mae,
+        fov_cone=fov_cone,
     )
 
 
@@ -530,11 +878,11 @@ def _locate_challenge_icon_center(prepared: PreparedMinimapFrame, iu, iv, best_s
     """定位搜索邻域内挑战原图标主体的实际中心 (cx, cy)，抑制右下角绿勾对质心的牵引。"""
     if tpl_center is not None:
         tcx, tcy = tpl_center
-        if math.hypot(tcx - iu, tcy - iv) <= SEARCH_RADIUS + 2.0:
+        if math.hypot(tcx - iu, tcy - iv) <= CHALLENGE_SEARCH_RADIUS + 2.0:
             return float(tcx), float(tcy)
 
     height, width = prepared.live_raw.shape[:2]
-    loc_half = SEARCH_RADIUS + CHALLENGE_ICON_KERNEL_RADIUS + 2
+    loc_half = CHALLENGE_SEARCH_RADIUS + CHALLENGE_ICON_KERNEL_RADIUS + 2
     guard = MAX_LOCAL_SHIFT + 1
     x0 = max(guard, iu - loc_half)
     x1 = min(width - guard, iu + loc_half + 1)
@@ -570,7 +918,7 @@ def _locate_challenge_icon_center(prepared: PreparedMinimapFrame, iu, iv, best_s
     kernel = _disc_kernel(CHALLENGE_ICON_KERNEL_RADIUS)
     response = cv2.filter2D(body_w, cv2.CV_32F, kernel, borderType=cv2.BORDER_CONSTANT)
     yy, xx = np.ogrid[y0:y1, x0:x1]
-    in_search = (xx - iu) ** 2 + (yy - iv) ** 2 <= SEARCH_RADIUS ** 2
+    in_search = (xx - iu) ** 2 + (yy - iv) ** 2 <= CHALLENGE_SEARCH_RADIUS ** 2
     if not np.any(in_search):
         return None
     masked_resp = np.where(in_search, response, -1.0)
@@ -644,9 +992,13 @@ def _detect_challenge_green_check(prepared: PreparedMinimapFrame, cx, cy, best_s
     fdy = (icy + yy) - cy
     r2 = fdx * fdx + fdy * fdy
 
-    # 右下角检查扇区必须完全在安全掩码内、无迷雾/HUD 遮挡且底图覆盖完整
-    br_guard = (fdx >= -1.0) & (fdy >= -1.0) & (fdx <= 17.5) & (fdy <= 17.5) & (r2 <= 18.5 ** 2)
+    # 右下角检查扇区必须完全在安全掩码内、无迷雾/HUD/视角扇形遮挡且底图覆盖完整
+    br_guard = (fdx >= -1.0) & (fdy >= -1.0) & (fdx <= 15.0) & (fdy <= 15.0) & (r2 <= 16.0 ** 2)
     valid_patch = prepared.valid_live[icy - ext:icy + ext + 1, icx - ext:icx + ext + 1]
+    if prepared.fov_cone is not None:
+        cone_patch = prepared.fov_cone[icy - ext:icy + ext + 1, icx - ext:icx + ext + 1]
+        if np.any(cone_patch[br_guard]):
+            return "occluded"
     bdx, bdy = best_shift
     cov_shifted = prepared.ref_covered[
         icy - pad + bdy:icy + pad + 1 + bdy,
@@ -697,14 +1049,16 @@ def _detect_challenge_green_check(prepared: PreparedMinimapFrame, cx, cy, best_s
     hsv = cv2.cvtColor(np.clip(live_win, 0, 255).astype(np.uint8), cv2.COLOR_BGR2HSV)
     hh, hs, hv = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
-    # 必须同时是显著前景、相对底图有真实绿度/绿纯度增量（彻底隔离绿色草地及边缘混合）、且自身符合 UI 鲜绿
+    # 必须同时是显著前景、相对底图有真实绿度/绿纯度增量（彻底隔离黄绿草地及边缘混合）、且自身符合 UI 鲜绿/薄荷绿
     is_foreground = (fg_env >= 15.0) & (fg_raw >= 19.0)
     has_green_gain = (
         (delta_gdom >= 14.0)
         | ((delta_gdom >= 8.0) & (delta_g >= 18.0) & (live_gdom >= 38.0))
         | ((delta_gratio >= 0.12) & (live_gdom >= 60.0) & (fg_env >= 24.0))
+        | ((hh >= 66) & (hh <= 86) & (lg - lr >= 45.0) & (lb - lr >= 18.0)
+           & (lg - lb >= 20.0) & (fg_env >= 22.0) & (delta_g >= 18.0))
     )
-    is_ui_green = (
+    is_std_ui_green = (
         (lg >= 115.0)
         & (lg - lr >= 22.0)
         & (lg - lb >= 18.0)
@@ -712,7 +1066,18 @@ def _detect_challenge_green_check(prepared: PreparedMinimapFrame, cx, cy, best_s
         & (hh >= 34) & (hh <= 86)
         & (hs >= 80) & (hv >= 115)
     )
-    fg_green = usable & is_foreground & has_green_gain & is_ui_green
+    # 实机探索挑战完成徽标为深灰圆底 + 高亮薄荷绿对勾（H 66-86 且 B 显著高于 R，彻底与 H 42-63、B≈R 的自然草丛分离）
+    is_mint_ui_green = (
+        (lg >= 125.0)
+        & (lg - lr >= 45.0)
+        & (lb - lr >= 18.0)
+        & (lg - lb >= 20.0)
+        & (live_gratio >= 0.19)
+        & (hh >= 66) & (hh <= 86)
+        & (hs >= 80) & (hv >= 125)
+    )
+    fg_mint = usable & is_foreground & has_green_gain & is_mint_ui_green
+    fg_green = usable & is_foreground & has_green_gain & (is_std_ui_green | is_mint_ui_green)
 
     br_zone = (
         (fdx >= -0.5) & (fdy >= -0.5)
@@ -761,17 +1126,27 @@ def _detect_challenge_green_check(prepared: PreparedMinimapFrame, cx, cy, best_s
     if not (gx >= 1.6 and gy >= 1.6 and gx + gy >= 4.8 and math.hypot(gx, gy) <= 16.5):
         return "none"
 
-    # 四象限不对称性：前景鲜绿必须显著集中在右下角，排除整图标偏绿或环境绿光特效
+    # 四象限不对称性：前景鲜绿必须显著集中在右下角，排除整图标偏绿或环境绿光特效；
+    # 若右下角簇本身主要是薄荷绿（H 66-86 且 B>R+18），则在薄荷绿通道上做四象限校验，
+    # 避免旁边自然草丛/灌木（H 55-63, B≈R）误杀合法薄荷绿对勾，同时仍拦截四象限薄荷绿特效。
+    mint_in_cluster = int(np.count_nonzero(fg_mint & cluster_bridge))
+    if mint_in_cluster >= max(CHALLENGE_MIN_GREEN_AREA, int(0.60 * best_area)):
+        quad_mask = fg_mint
+        ref_area = mint_in_cluster
+    else:
+        quad_mask = fg_green
+        ref_area = best_area
+
     quad_disc = usable & (r2 <= 18.5 ** 2)
-    tl_g = int(np.count_nonzero(fg_green & quad_disc & (fdx < -1.5) & (fdy < -1.5)))
-    tr_g = int(np.count_nonzero(fg_green & quad_disc & (fdx > 1.5) & (fdy < -1.5)))
-    bl_g = int(np.count_nonzero(fg_green & quad_disc & (fdx < -1.5) & (fdy > 1.5)))
+    tl_g = int(np.count_nonzero(quad_mask & quad_disc & (fdx < -1.5) & (fdy < -1.5)))
+    tr_g = int(np.count_nonzero(quad_mask & quad_disc & (fdx > 1.5) & (fdy < -1.5)))
+    bl_g = int(np.count_nonzero(quad_mask & quad_disc & (fdx < -1.5) & (fdy > 1.5)))
     other_g = tl_g + tr_g + bl_g
-    if max(tl_g, tr_g, bl_g) > max(2, int(0.28 * best_area)):
+    if max(tl_g, tr_g, bl_g) > max(2, int(0.28 * ref_area)):
         return "none"
-    if other_g > max(3, int(0.40 * best_area)):
+    if other_g > max(3, int(0.40 * ref_area)):
         return "none"
-    if best_area / max(1, best_area + other_g) < 0.72:
+    if ref_area / max(1, ref_area + other_g) < 0.72:
         return "none"
 
     # 原图标主体存在性：中心盘内除绿勾外须有真实图标主体前景，排除空地孤立绿斑
@@ -783,7 +1158,8 @@ def _detect_challenge_green_check(prepared: PreparedMinimapFrame, cx, cy, best_s
     return "checked"
 
 
-def inspect_point_on_prepared(point, fix, prepared: PreparedMinimapFrame, icon_templates=None):
+def inspect_point_on_prepared(point, fix, prepared: PreparedMinimapFrame, icon_templates=None,
+                              *, parent_xy=None):
     """在已校准的小地图帧上检查单个点位：返回 Observation(present / absent / inconclusive)。"""
     if prepared is None:
         return Observation("inconclusive", "frame_unprepared")
@@ -807,6 +1183,15 @@ def inspect_point_on_prepared(point, fix, prepared: PreparedMinimapFrame, icon_t
     if not np.all(live_valid_patch[check_disc]):
         return Observation("inconclusive", "masked_or_fogged", u=u, v=v)
 
+    search_disc = _disc_mask(SEARCH_RADIUS, SEARCH_RADIUS)
+    if prepared.fov_cone is not None:
+        cone_patch = prepared.fov_cone[
+            iv - SEARCH_RADIUS:iv + SEARCH_RADIUS + 1,
+            iu - SEARCH_RADIUS:iu + SEARCH_RADIUS + 1,
+        ]
+        if np.any(cone_patch[search_disc]):
+            return Observation("inconclusive", "fov_cone", u=u, v=v)
+
     cov_half = SAFE_CHECK_RADIUS + MAX_LOCAL_SHIFT + 1
     cov_disc = _disc_mask(cov_half, cov_half)
     cov_patch = prepared.ref_covered[iv - cov_half:iv + cov_half + 1, iu - cov_half:iu + cov_half + 1]
@@ -816,45 +1201,75 @@ def inspect_point_on_prepared(point, fix, prepared: PreparedMinimapFrame, icon_t
     # 1. 可选游戏图标模板匹配增强（若本地存在对应 PNG）
     tpl_hit, tpl_score, tpl_center = False, 0.0, None
     if icon_templates is not None:
+        tpl_radius = CHALLENGE_SEARCH_RADIUS if point.category in CHALLENGE_CATEGORIES else SEARCH_RADIUS
         tpl_hit, tpl_score, tpl_center = icon_templates.match_with_center(
-            point.category, prepared.live_raw, prepared.pred_raw, iu, iv, SEARCH_RADIUS
+            point.category, prepared.live_raw, prepared.pred_raw, iu, iv, tpl_radius
         )
         if tpl_hit and point.category not in CHALLENGE_CATEGORIES:
             return Observation("present", "game_icon_template", u=u, v=v, template_score=tpl_score)
 
-    # 2. 局部微对齐（吸收 ±2 px 定位量化与亚像素偏移）
-    # 取 SAFE_CHECK_RADIUS + 1 (= 17) 的外扩块，保证 3x3 腐蚀/膨胀与 Sobel 后在 SAFE_CHECK_RADIUS (= 16) 上无边界伪影，
-    # 再经 7x7 / 9x9 滑窗均值后在完整 SEARCH_RADIUS (= 13) 搜索圆盘内无边缘衰减。
+    # 2. 局部微对齐（吸收 ±3 px 定位量化、亚像素及比例量化偏移）
+    # 取 SAFE_CHECK_RADIUS + 1 (= 13) 的外扩块，保证 3x3 腐蚀/膨胀与 Sobel 后在 SAFE_CHECK_RADIUS (= 12) 上无边界伪影，
+    # 再经 7x7 滑窗均值后在完整 SEARCH_RADIUS (= 9) 搜索圆盘内无边缘衰减。
     pad = SAFE_CHECK_RADIUS + 1
     margin = pad - SEARCH_RADIUS  # 4
     live_pad = prepared.live_smooth[iv - pad:iv + pad + 1, iu - pad:iu + pad + 1].astype(np.float32)
     live_ext = live_pad[1:-1, 1:-1]
     ext_disc = _disc_mask(SAFE_CHECK_RADIUS, SAFE_CHECK_RADIUS)
-    search_disc = _disc_mask(SEARCH_RADIUS, SEARCH_RADIUS)
     best_shift, best_pred_pad = _find_best_local_shift(
         live_ext, prepared.pred_smooth, iu, iv, pad, ext_disc
     )
 
     pred_ext = best_pred_pad[1:-1, 1:-1]
 
-    # 3. 颜色/亮度残差（含 3x3 亚像素边缘包络残差与原始残差）
+    # 2b. 外环局域缓慢偏色补偿：利用点位外侧背景环带 [SEARCH_RADIUS+1, BIAS_OUTER_RADIUS] 的中值估计
+    # 半透明小地图透色与树冠等局域色调漂移（严格限幅 ±18 且完全位于紧凑图标主体外侧，绝不抵消真实图标）。
+    bdx, bdy = best_shift
+    outer_r = BIAS_OUTER_RADIUS
+    ring_valid = (
+        _BIAS_RING_MASK
+        & prepared.valid_live[iv - outer_r:iv + outer_r + 1, iu - outer_r:iu + outer_r + 1]
+        & prepared.ref_covered[
+            iv - outer_r + bdy:iv + outer_r + 1 + bdy,
+            iu - outer_r + bdx:iu + outer_r + 1 + bdx,
+        ]
+    )
+    if prepared.fov_cone is not None:
+        ring_valid = ring_valid & (~prepared.fov_cone[
+            iv - outer_r:iv + outer_r + 1, iu - outer_r:iu + outer_r + 1
+        ])
+    ring_sub = ring_valid[::2, ::2]
+    if int(np.count_nonzero(ring_sub)) >= 20:
+        l_ring = prepared.live_smooth[
+            iv - outer_r:iv + outer_r + 1:2, iu - outer_r:iu + outer_r + 1:2
+        ][ring_sub].astype(np.float32)
+        p_ring = prepared.pred_smooth[
+            iv - outer_r + bdy:iv + outer_r + 1 + bdy:2,
+            iu - outer_r + bdx:iu + outer_r + 1 + bdx:2,
+        ][ring_sub].astype(np.float32)
+        diff_ring = l_ring - p_ring
+        mid = len(diff_ring) // 2
+        local_bias = np.clip(np.partition(diff_ring, mid, axis=0)[mid], -LOCAL_BIAS_MAX, LOCAL_BIAS_MAX)
+    else:
+        local_bias = np.zeros(3, dtype=np.float32)
+
+    live_ext_adj = live_ext - local_bias
+
+    # 3. 颜色/亮度残差（含 3x3 亚像素边缘包络残差与原始残差，严格在 SEARCH_RADIUS 圆盘内掩码滑窗避免邻近图标外溢）
     pred_min_ext = cv2.erode(best_pred_pad, _KERNEL_3)[1:-1, 1:-1]
     pred_max_ext = cv2.dilate(best_pred_pad, _KERNEL_3)[1:-1, 1:-1]
-    env_diff_ext = _max3(
-        np.maximum(0.0, np.maximum(live_ext - pred_max_ext, pred_min_ext - live_ext))
-    ).astype(np.float32, copy=False)
-    raw_diff_ext = _max3(np.abs(live_ext - pred_ext)).astype(np.float32, copy=False)
+    env_diff = _max3(
+        np.maximum(0.0, np.maximum(live_ext_adj - pred_max_ext, pred_min_ext - live_ext_adj))
+    )[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF].astype(np.float32, copy=False)
+    raw_diff = _max3(
+        np.abs(live_ext_adj - pred_ext)
+    )[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF].astype(np.float32, copy=False)
+    unadj_raw = _max3(np.abs(live_ext - pred_ext))[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF]
+    unadj_mean_raw = float(unadj_raw[search_disc].mean())
 
-    box7_env = cv2.boxFilter(env_diff_ext, -1, (7, 7), normalize=True, borderType=cv2.BORDER_REPLICATE)
-    box7_center = box7_env[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF]
-    peak_env = float(box7_center[search_disc].max())
-
-    box9_raw = cv2.boxFilter(raw_diff_ext, -1, (9, 9), normalize=True, borderType=cv2.BORDER_REPLICATE)
-    box9_center = box9_raw[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF]
-    peak_raw9 = float(box9_center[search_disc].max())
-
-    env_diff = env_diff_ext[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF]
-    raw_diff = raw_diff_ext[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF]
+    peak_env = _masked_box7_peak(env_diff)
+    peak_raw7 = _masked_box7_peak(raw_diff)
+    mean_env = float(env_diff[search_disc].mean())
     mean_raw = float(raw_diff[search_disc].mean())
 
     sig_mask = ((env_diff >= 18.0) & search_disc).astype(np.uint8)
@@ -869,35 +1284,68 @@ def inspect_point_on_prepared(point, fix, prepared: PreparedMinimapFrame, icon_t
     live_grad_ext = _color_gradient(live_pad)[1:-1, 1:-1]
     pred_grad_pad = _color_gradient(best_pred_pad)
     pred_grad_env_ext = cv2.dilate(pred_grad_pad, _KERNEL_3)[1:-1, 1:-1] * 1.18 + 14.0
-    grad_excess_ext = np.maximum(0.0, live_grad_ext - pred_grad_env_ext).astype(np.float32)
-    grad_box7 = cv2.boxFilter(grad_excess_ext, -1, (7, 7), normalize=True, borderType=cv2.BORDER_REPLICATE)
-    grad_center = grad_box7[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF]
-    grad_peak = float(grad_center[search_disc].max())
-    grad_excess = grad_excess_ext[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF]
+    grad_excess = np.maximum(0.0, live_grad_ext - pred_grad_env_ext)[
+        BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF
+    ].astype(np.float32, copy=False)
+    grad_peak = _masked_box7_peak(grad_excess)
     grad_high_count = int(np.count_nonzero((grad_excess >= 30.0) & search_disc))
 
-    # 5. 高亮/金色/高饱和 HUD 字形像素增量
+    # 5. 高亮/金色/高饱和 HUD 字形像素增量（与未模糊 pred_raw 对比并要求真实前景残差 >= 16，防止普通草地/木屋误计）
     live_raw_center = prepared.live_raw[
         iv - SEARCH_RADIUS:iv + SEARCH_RADIUS + 1,
         iu - SEARCH_RADIUS:iu + SEARCH_RADIUS + 1,
     ].astype(np.float32)
+    pred_raw_pad = prepared.pred_raw[
+        iv - pad + bdy:iv + pad + 1 + bdy,
+        iu - pad + bdx:iu + pad + 1 + bdx,
+    ].astype(np.float32)
     live_glyph = _glyph_highlight_mask(live_raw_center, relaxed=False)
-    ref_glyph_pad = _glyph_highlight_mask(best_pred_pad, relaxed=True)
+    ref_glyph_pad = _glyph_highlight_mask(pred_raw_pad, relaxed=True)
     ref_glyph_env = cv2.dilate(ref_glyph_pad, _KERNEL_5)[margin:-margin, margin:-margin]
-    new_glyph = (live_glyph > 0) & (ref_glyph_env == 0) & search_disc
+    pred_raw_min = cv2.erode(pred_raw_pad, _KERNEL_3)[margin:-margin, margin:-margin]
+    pred_raw_max = cv2.dilate(pred_raw_pad, _KERNEL_3)[margin:-margin, margin:-margin]
+    live_raw_adj = live_raw_center - local_bias
+    glyph_fg_env = _max3(
+        np.maximum(0.0, np.maximum(live_raw_adj - pred_raw_max, pred_raw_min - live_raw_adj))
+    )
+    new_glyph = (live_glyph > 0) & (ref_glyph_env == 0) & (glyph_fg_env >= 16.0) & search_disc
     glyph_pixels = int(np.count_nonzero(new_glyph))
 
-    # 严格确认干净无图标 -> absent（对所有白名单分类生效，探索挑战也兼容完全无图标形态）
+    # 严格确认干净无图标 -> absent（对所有白名单分类生效，探索挑战也兼容完全无图标形态）：
+    # 1) localized_spike 拦截局部突起（例如边缘偏移的小图标会在 env 与 raw 上同时形成相对背景均值的尖峰）；
+    # 2) clean_std 覆盖常规干净地形与高对比度地形边线的亚像素偏移；
+    # 3) clean_smooth_hue 覆盖木桥/暖色屋顶等大面积平滑色偏地形（要求几乎零新轮廓梯度且无局部尖峰）。
+    env_spike = peak_env - mean_env
+    raw_spike = peak_raw7 - mean_raw
+    localized_spike = env_spike >= 4.2 and raw_spike >= 7.5
+    clean_std = (
+        not localized_spike
+        and peak_env <= 9.0
+        and blob_area <= 6
+        and sig_count <= 10
+        and (peak_raw7 <= 15.0 or (peak_raw7 <= 18.5 and peak_env <= 6.5))
+        and mean_raw <= 10.5
+        and unadj_mean_raw <= 20.0
+        and grad_peak <= 12.0
+        and grad_high_count <= 6
+    )
+    clean_smooth_hue = (
+        not localized_spike
+        and env_spike <= 8.0
+        and peak_env <= 15.0
+        and blob_area <= 7
+        and sig_count <= 12
+        and (peak_raw7 <= 22.0 if peak_env <= 12.0 else peak_raw7 <= 21.0)
+        and mean_raw <= 16.5
+        and unadj_mean_raw <= 20.0
+        and grad_peak <= 5.5
+        and grad_high_count <= 2
+        and tpl_score < 0.52
+    )
     if (not tpl_hit
-            and peak_env <= 9.5
-            and blob_area <= 6
-            and sig_count <= 10
-            and peak_raw9 <= 13.5
-            and mean_raw <= 10.5
-            and grad_peak <= 11.0
-            and grad_high_count <= 6
             and glyph_pixels <= 3
-            and tpl_score < TEMPLATE_ABSENT_CEIL):
+            and tpl_score < TEMPLATE_ABSENT_CEIL
+            and (clean_std or clean_smooth_hue)):
         return Observation("absent", "clean_terrain", u=u, v=v, peak_env=peak_env,
                            mean_raw=mean_raw, grad_peak=grad_peak, glyph_pixels=glyph_pixels,
                            template_score=tpl_score)
@@ -907,24 +1355,50 @@ def inspect_point_on_prepared(point, fix, prepared: PreparedMinimapFrame, icon_t
         present_reason = "game_icon_template"
     elif glyph_pixels >= 10:
         present_reason = "glyph_highlight"
-    elif peak_env >= 13.5 or blob_area >= 16 or sig_count >= 26 or peak_raw9 >= 17.5:
+    elif (peak_env >= 15.5
+          or blob_area >= 16
+          or sig_count >= 26
+          or (peak_raw7 >= 22.0 and (grad_peak >= 12.0 or (peak_env >= 12.0 and grad_peak >= 6.0)))):
         present_reason = "color_residual"
-    elif grad_peak >= 16.0 or grad_high_count >= 18:
+    elif grad_peak >= 18.0 or grad_high_count >= 18:
         present_reason = "gradient_excess"
 
-    # 探索挑战 / 挑战：已完成时小地图保留原图标并在右下角增加绿色对勾
-    if point.category in CHALLENGE_CATEGORIES and present_reason is not None:
-        center = _locate_challenge_icon_center(prepared, iu, iv, best_shift, tpl_center)
-        if center is not None:
-            check_state = _detect_challenge_green_check(prepared, *center, best_shift)
-            if check_state == "checked":
-                return Observation("absent", "challenge_green_check", u=u, v=v, peak_env=peak_env,
-                                   mean_raw=mean_raw, grad_peak=grad_peak, glyph_pixels=glyph_pixels,
-                                   template_score=tpl_score)
-            if check_state == "occluded":
-                return Observation("inconclusive", "challenge_corner_occluded", u=u, v=v,
-                                   peak_env=peak_env, mean_raw=mean_raw, grad_peak=grad_peak,
-                                   glyph_pixels=glyph_pixels, template_score=tpl_score)
+    # 探索挑战 / 挑战，以及附属于挑战/场景玩法的 `:playable:` 奖励点位（如挑战完成后给的宝箱）：
+    # 小地图上这些玩法以挑战图标显示，完成后保留原图标并在右下角增加绿色对勾。
+    # 若点位本身匹配到宝箱等自身未完成模板（前文已直接返回 present/game_icon_template），绝不会进入此处。
+    if present_reason is not None and (point.category in CHALLENGE_CATEGORIES or playable_parent_id(point.id) is not None):
+        anchor_u, anchor_v = iu, iv
+        anchor_tpl_center = tpl_center if point.category in CHALLENGE_CATEGORIES else None
+        allow_check = True
+        if point.category not in CHALLENGE_CATEGORIES:
+            if parent_xy is not None:
+                pu, pv = project_to_minimap(parent_xy[0], parent_xy[1], fix)
+                dist_mm = math.hypot(pu - u, pv - v)
+                pr = math.hypot(pu - CENTER[0], pv - CENTER[1])
+                if dist_mm <= PLAYABLE_PARENT_MAX_MM:
+                    if not ((MIN_SAFE_RADIUS - 10.0) <= pr <= (MAX_SAFE_RADIUS + 4.0)):
+                        return Observation("inconclusive", "challenge_corner_occluded", u=u, v=v,
+                                           peak_env=peak_env, mean_raw=mean_raw, grad_peak=grad_peak,
+                                           glyph_pixels=glyph_pixels, template_score=tpl_score)
+                    anchor_u, anchor_v = round(pu), round(pv)
+                else:
+                    allow_check = False
+            if allow_check and icon_templates is not None:
+                _, _, anchor_tpl_center = icon_templates.match_with_center(
+                    "探索挑战", prepared.live_raw, prepared.pred_raw, anchor_u, anchor_v, CHALLENGE_SEARCH_RADIUS
+                )
+        if allow_check:
+            center = _locate_challenge_icon_center(prepared, anchor_u, anchor_v, best_shift, anchor_tpl_center)
+            if center is not None:
+                check_state = _detect_challenge_green_check(prepared, *center, best_shift)
+                if check_state == "checked":
+                    return Observation("absent", "challenge_green_check", u=u, v=v, peak_env=peak_env,
+                                       mean_raw=mean_raw, grad_peak=grad_peak, glyph_pixels=glyph_pixels,
+                                       template_score=tpl_score)
+                if check_state == "occluded":
+                    return Observation("inconclusive", "challenge_corner_occluded", u=u, v=v,
+                                       peak_env=peak_env, mean_raw=mean_raw, grad_peak=grad_peak,
+                                       glyph_pixels=glyph_pixels, template_score=tpl_score)
 
     if present_reason is not None:
         return Observation("present", present_reason, u=u, v=v, peak_env=peak_env,
@@ -965,6 +1439,7 @@ class MinimapDoneMonitor:
         self.tracks = {}
         self.region = None
         self.next_sample = -math.inf
+        self._scale_cache = None
 
     def clear_icon_cache(self):
         self.icon_templates.clear()
@@ -982,6 +1457,7 @@ class MinimapDoneMonitor:
         if region != self.region:
             self.tracks.clear()
             self.region = region
+            self._scale_cache = None
         key = (region, point_id)
         track = self.tracks.get(key)
         if track is None:
@@ -997,10 +1473,7 @@ class MinimapDoneMonitor:
             return False
 
         if status != "absent":
-            track.absent_count = 0
-            track.absent_reason = ""
-            track.first_absent = 0.0
-            track.last_absent = 0.0
+            # 短暂 inconclusive（如视角扇形扫过、挑战右下角暂时靠边）保留已累计的 absent 计数，由 stale_gap 自然超时
             return False
 
         if now < track.cooldown_until or now < track.emitted_until:
@@ -1030,6 +1503,27 @@ class MinimapDoneMonitor:
             return True
         return False
 
+    def _select_active(self, region_targets, eff_fix, now):
+        max_map_radius = (MAX_SAFE_RADIUS + 2.0) * eff_fix.scale
+        nearby = region_targets.around(eff_fix.x, eff_fix.y, max_map_radius)
+        in_ring = []
+        for point in nearby:
+            if point.category not in MINIMAP_AUTO_CATEGORIES:
+                continue
+            u, v = project_to_minimap(point.x, point.y, eff_fix)
+            r = math.hypot(u - CENTER[0], v - CENTER[1])
+            if MIN_SAFE_RADIUS <= r <= MAX_SAFE_RADIUS:
+                in_ring.append(point)
+        active = []
+        for point in in_ring:
+            track = self.tracks.get((eff_fix.region, point.id))
+            if track is not None and (now < track.cooldown_until or now < track.emitted_until):
+                track.absent_count = 0
+                track.absent_reason = ""
+                continue
+            active.append(point)
+        return in_ring, active
+
     def step(self, frame, fix, maps, targets_by_region, now, *,
              clean=None, fog=None, norm_frame=None):
         """按采样周期评估当前小地图安全环内的候选目标点。返回 (confirmed_point_ids, sample_summary)。"""
@@ -1040,6 +1534,7 @@ class MinimapDoneMonitor:
             self.tracks.clear()
             self.region = fix.region
             self.next_sample = -math.inf
+            self._scale_cache = None
 
         if now + 1e-6 < self.next_sample:
             return (), None
@@ -1059,42 +1554,30 @@ class MinimapDoneMonitor:
                 "absent": 0, "inconclusive": 0, "cooldown": 0, "triggered": 0,
             }
 
-        # 预筛选：仅取出投影落在安全观测环 [MIN_SAFE_RADIUS, MAX_SAFE_RADIUS] 内的白名单候选点
-        max_map_radius = (MAX_SAFE_RADIUS + 2.0) * fix.scale
-        nearby = region_targets.around(fix.x, fix.y, max_map_radius)
-        in_ring = []
-        in_ring_keys = set()
-        for point in nearby:
-            if point.category not in MINIMAP_AUTO_CATEGORIES:
-                continue
-            u, v = project_to_minimap(point.x, point.y, fix)
-            if MIN_SAFE_RADIUS <= math.hypot(u - CENTER[0], v - CENTER[1]) <= MAX_SAFE_RADIUS:
-                in_ring.append(point)
-                in_ring_keys.add((fix.region, point.id))
+        map_data = maps.get(fix.region)
+        scale_key = (fix.region, round(fix.scale, 3))
+        live_raw = None
+        if self._scale_cache is not None and self._scale_cache[:2] == scale_key:
+            refined_scale = self._scale_cache[2]
+        else:
+            # 仅在宽邻域内确有目标点时，首次做一次粗到精比例校准（~10ms 缓存复用，空旷区域零开销）
+            probe_nearby = region_targets.around(fix.x, fix.y, (MAX_SAFE_RADIUS + 18.0) * fix.scale)
+            if probe_nearby and map_data is not None and frame is not None:
+                live_raw = (norm_frame if norm_frame is not None and norm_frame.shape == (*FRAME_SIZE[::-1], 3)
+                            else normalized(frame))
+                refined_scale = _refine_scale_for_frame(live_raw, fix, map_data, clean=clean, fog=fog)
+                self._scale_cache = (scale_key[0], scale_key[1], refined_scale, now)
+            else:
+                refined_scale = fix.scale
 
-        # 已离开安全观测环的点清零未完成连续计数（保留 present 冷却）
-        for key, track in self.tracks.items():
-            if key not in in_ring_keys and track.absent_count:
-                track.absent_count = 0
-                track.absent_reason = ""
-                track.first_absent = 0.0
-                track.last_absent = 0.0
+        eff_fix = replace(fix, scale=refined_scale) if refined_scale != fix.scale else fix
+        in_ring, active_points = self._select_active(region_targets, eff_fix, now)
 
         if not in_ring:
             return (), {
                 "at": now, "candidates": 0, "present": 0,
                 "absent": 0, "inconclusive": 0, "cooldown": 0, "triggered": 0,
             }
-
-        # 过滤掉尚处于 present 冷却或刚触发防抖中的点；若全部在冷却中则跳过整帧仿射与光度拟合
-        active_points = []
-        for point in in_ring:
-            track = self.tracks.get((fix.region, point.id))
-            if track is not None and (now < track.cooldown_until or now < track.emitted_until):
-                track.absent_count = 0
-                track.absent_reason = ""
-                continue
-            active_points.append(point)
 
         cooldown_count = len(in_ring) - len(active_points)
         if not active_points:
@@ -1103,10 +1586,33 @@ class MinimapDoneMonitor:
                 "absent": 0, "inconclusive": 0, "cooldown": cooldown_count, "triggered": 0,
             }
 
-        map_data = maps.get(fix.region)
         prepared = prepare_minimap_frame(
-            frame, fix, map_data, clean=clean, fog=fog, norm_frame=norm_frame
+            frame, eff_fix, map_data, clean=clean, fog=fog,
+            norm_frame=live_raw if live_raw is not None else norm_frame,
         )
+        # 若跟踪中途因骑乘/上下坐骑发生小地图缩放漂移（inlier_mae 显著恶化），每隔 SCALE_REPROBE_INTERVAL 重校准一次比例
+        if (map_data is not None and frame is not None
+                and (prepared is None or prepared.inlier_mae > 4.5)
+                and self._scale_cache is not None
+                and now - self._scale_cache[3] >= SCALE_REPROBE_INTERVAL):
+            if live_raw is None:
+                live_raw = (norm_frame if norm_frame is not None and norm_frame.shape == (*FRAME_SIZE[::-1], 3)
+                            else normalized(frame))
+            new_scale = _refine_scale_for_frame(live_raw, fix, map_data, clean=clean, fog=fog)
+            self._scale_cache = (scale_key[0], scale_key[1], new_scale, now)
+            if abs(new_scale - eff_fix.scale) >= 0.01:
+                eff_fix = replace(fix, scale=new_scale)
+                in_ring, active_points = self._select_active(region_targets, eff_fix, now)
+                cooldown_count = len(in_ring) - len(active_points)
+                if not active_points:
+                    return (), {
+                        "at": now, "candidates": len(in_ring), "present": 0,
+                        "absent": 0, "inconclusive": 0, "cooldown": cooldown_count, "triggered": 0,
+                    }
+                prepared = prepare_minimap_frame(
+                    frame, eff_fix, map_data, clean=clean, fog=fog, norm_frame=live_raw,
+                )
+
         if prepared is None:
             self.interrupt()
             return (), {
@@ -1118,9 +1624,12 @@ class MinimapDoneMonitor:
         confirmed = []
         counts = {"present": 0, "absent": 0, "inconclusive": 0}
         for point in active_points:
-            obs = inspect_point_on_prepared(point, fix, prepared, self.icon_templates)
+            obs = inspect_point_on_prepared(
+                point, eff_fix, prepared, self.icon_templates,
+                parent_xy=region_targets.playable_parents.get(point.id),
+            )
             counts[obs.status] += 1
-            if self.observe_status(fix.region, point.id, obs.status, now, reason=obs.reason):
+            if self.observe_status(eff_fix.region, point.id, obs.status, now, reason=obs.reason):
                 confirmed.append(point.id)
 
         summary = {

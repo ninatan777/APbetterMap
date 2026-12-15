@@ -3575,7 +3575,7 @@ class MapWindow:
             else:
                 self.mark_nearby_done(now)
         self.overlay.update(now, self.overlay_snapshot, self.fix, self.heading, self.maps,
-                            self.visible_pins, self.overlay_revision)
+                            self.overlay_pins, self.overlay_revision)
         self.publish_auto_done_options()
         if self.startup_hotkey_pending:
             self.startup_hotkey_pending = False
@@ -5338,20 +5338,25 @@ class MapWindow:
                     c.coords(line, *points[i], *points[i+1])
                 c.itemconfigure(line, fill=fill, state="normal" if i < segments else "hidden")
 
-    def visible_pins(self, region, center, zoom, width, height, selected=None):
+    def visible_pins(self, region, center, zoom, width, height, selected=None, *, hide_done=None):
         index = self.pois.get(region)
         extras = self.extra_points(region)
         done = self.store.done(region)
         filters = self.store.data["filters"]
         allowed = self.search_allowed_ids if region == self.region else None
+        hide = self.hide_done.get() if hide_done is None else hide_done
         if index is None and allowed is not None:
             index = POIIndex(())
         if index:
             points = index.visible(center, zoom, width, height, filters, done,
-                                   self.hide_done.get(), extras, selected, allowed)
+                                   hide, extras, selected, allowed)
         else:
             points = [p for p in extras if enabled(p.category, filters) or p == selected]
         return points, done
+
+    def overlay_pins(self, region, center, zoom, width, height):
+        # 悬浮额外小地图不保留已完成的灰标+绿勾，直接移除已完成点位（同时避免遮挡邻近未完成点）。
+        return self.visible_pins(region, center, zoom, width, height, hide_done=True)
 
     def draw_pins(self, screen, width, height, zoom):
         c = self.canvas

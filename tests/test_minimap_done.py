@@ -159,23 +159,23 @@ class MinimapGeometryAndVisionTests(unittest.TestCase):
         targets = {"xysg": md.RegionTargets([point])}
         maps = {"xysg": fmap}
 
-        # 1. 无图标（含逐通道亮度/对比度偏移 + 轻度模糊 + 高斯噪点）：连续 4 帧且 >= 1.2s 触发
+        # 1. 无图标（含逐通道亮度/对比度偏移 + 轻度模糊 + 高斯噪点）：连续 3 帧且 >= 0.50s 触发
         monitor = md.MinimapDoneMonitor()
         triggered = []
-        for step in range(4):
-            now = step * 0.40
+        for step in range(3):
+            now = step * 0.25
             frame = _synthesize_live_frame(
                 fmap, true_fix, gain=(0.86, 0.91, 0.83), bias=(18, 12, 24),
                 blur_sigma=0.55, noise_std=3.0, seed=100 + step,
             )
             done_ids, summary = monitor.step(frame, noisy_fix, maps, targets, now)
             self.assertEqual(summary["absent"], 1)
-            if step < 3:
+            if step < 2:
                 self.assertEqual(done_ids, ())
             triggered.extend(done_ids)
         self.assertEqual(triggered, ["c1"])
 
-        # 2. 各类图标（含偏移 6-8 px 的白/金/彩/暗色图标）：坚决判为 present，清零计数并进入 5s 冷却
+        # 2. 各类图标（含偏移 6-8 px 的白/金/彩/暗色图标）：坚决判为 present，清零计数并进入 1.2s 冷却
         u, v = md.project_to_minimap(point.x, point.y, true_fix)
         icon_cases = (
             ("white_offset", (240, 242, 245), (7, -4)),
@@ -190,29 +190,29 @@ class MinimapGeometryAndVisionTests(unittest.TestCase):
                     fmap, true_fix, gain=(0.90, 0.90, 0.90), bias=(14, 14, 14),
                     blur_sigma=0.4, noise_std=2.5, seed=7,
                 )
-                # 先累计 3 帧 absent（差 1 帧就要触发）
-                for step in range(3):
-                    ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, step * 0.40)
+                # 先累计 2 帧 absent（差 1 帧就要触发）
+                for step in range(2):
+                    ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, step * 0.25)
                     self.assertEqual(ids, ())
 
-                # 第 4 帧出现带偏移图标 -> 必须判为 present，清零并进入 5.0s 冷却
+                # 第 3 帧出现带偏移图标 -> 必须判为 present，清零并进入 1.2s 冷却
                 icon_frame = clean_frame.copy()
                 cv2.circle(icon_frame, (round(u) + dx, round(v) + dy), 7, bgr_color, -1, cv2.LINE_AA)
-                ids, summary = mon.step(icon_frame, noisy_fix, maps, targets, 1.20)
+                ids, summary = mon.step(icon_frame, noisy_fix, maps, targets, 0.50)
                 self.assertEqual(ids, ())
                 self.assertEqual(summary["present"], 1)
 
-                # 冷却期（1.20 ~ 6.20s）内即使图标消失，也绝不累计或触发
-                for step in range(1, 13):
-                    t = 1.20 + step * 0.40  # 1.60 .. 6.00 < 6.20
+                # 冷却期（0.50 ~ 1.70s）内即使图标消失，也绝不累计或触发
+                for step in range(1, 5):
+                    t = 0.50 + step * 0.25  # 0.75, 1.00, 1.25, 1.50 < 1.70
                     ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, t)
                     self.assertEqual(ids, ())
 
-                # 冷却期结束后（t >= 6.20），重新连续满 4 帧才触发
-                for step in range(3):
-                    ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, 6.40 + step * 0.40)
+                # 冷却期结束后（t >= 1.70），重新连续满 3 帧才触发
+                for step in range(2):
+                    ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, 1.75 + step * 0.25)
                     self.assertEqual(ids, ())
-                ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, 6.40 + 3 * 0.40)
+                ids, _ = mon.step(clean_frame, noisy_fix, maps, targets, 1.75 + 2 * 0.25)
                 self.assertEqual(ids, ("c1",))
 
     def test_flat_map_triggers_when_absent_and_blocks_icons(self):
@@ -222,32 +222,32 @@ class MinimapGeometryAndVisionTests(unittest.TestCase):
         targets = {"xysg": md.RegionTargets([point])}
         maps = {"xysg": fmap}
 
-        # 有暗色偏移图标时坚决不触发（首帧判 present 后进入 5s 冷却跳过，冷却期满再次判 present）
+        # 有暗色偏移图标时坚决不触发（首帧判 present 后进入 1.2s 冷却跳过，每 5 帧冷却期满再次判 present）
         u, v = md.project_to_minimap(point.x, point.y, fix)
         monitor = md.MinimapDoneMonitor()
-        for step in range(15):
-            now = step * 0.40
+        for step in range(10):
+            now = step * 0.25
             frame = _synthesize_live_frame(
                 fmap, fix, gain=(0.92, 0.94, 0.90), bias=(12, 8, 15), noise_std=2.2, seed=200 + step
             )
             cv2.circle(frame, (round(u) + 6, round(v) - 6), 6, (50, 78, 55), -1, cv2.LINE_AA)
             ids, summary = monitor.step(frame, fix, maps, targets, now)
             self.assertEqual(ids, ())
-            if step in (0, 13):
+            if step % 5 == 0:
                 self.assertEqual(summary["present"], 1)
                 self.assertEqual(summary["cooldown"], 0)
             else:
                 self.assertEqual(summary["present"], 0)
                 self.assertEqual(summary["cooldown"], 1)
 
-        # 无图标平坦底图连续 4 帧自动触发
+        # 无图标平坦底图连续 3 帧自动触发
         monitor.reset()
         fired = []
-        for step in range(4):
+        for step in range(3):
             frame = _synthesize_live_frame(
                 fmap, fix, gain=(0.92, 0.94, 0.90), bias=(12, 8, 15), noise_std=2.2, seed=300 + step
             )
-            ids, summary = monitor.step(frame, fix, maps, targets, step * 0.40)
+            ids, summary = monitor.step(frame, fix, maps, targets, step * 0.25)
             self.assertEqual(summary["absent"], 1)
             fired.extend(ids)
         self.assertEqual(fired, ["w1"])
@@ -308,7 +308,7 @@ class ChallengeGreenCheckmarkTests(unittest.TestCase):
                         targets = {"xysg": md.RegionTargets([pt])}
                         mon = md.MinimapDoneMonitor()
                         fired = []
-                        for step in range(4):
+                        for step in range(3):
                             frame = _synthesize_live_frame(
                                 fmap, fix, gain=(0.94, 0.97, 0.92), bias=(10, 6, 12),
                                 blur_sigma=0.35, noise_std=2.0, seed=400 + step,
@@ -317,7 +317,7 @@ class ChallengeGreenCheckmarkTests(unittest.TestCase):
                             prep = md.prepare_minimap_frame(frame, noisy_fix, fmap)
                             obs = md.inspect_point_on_prepared(pt, noisy_fix, prep)
                             self.assertEqual((obs.status, obs.reason), ("absent", "challenge_green_check"))
-                            ids, _ = mon.step(frame, noisy_fix, {"xysg": fmap}, targets, step * 0.40)
+                            ids, _ = mon.step(frame, noisy_fix, {"xysg": fmap}, targets, step * 0.25)
                             fired.extend(ids)
                         self.assertEqual(fired, ["ch-ok"])
 
@@ -331,14 +331,13 @@ class ChallengeGreenCheckmarkTests(unittest.TestCase):
         _draw_challenge_icon(checked_frame, round(u), round(v), check_kind="badge")
 
         mon = md.MinimapDoneMonitor()
-        for step in range(3):
-            self.assertEqual(mon.step(clean_frame, fix, {"xysg": fmap}, targets, step * 0.40)[0], ())
-        # 第 4 帧切换成另一种完成形态 -> 重新计数，不能在第 4 帧拼凑触发
-        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 1.20)[0], ())
-        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 1.60)[0], ())
-        # 继续保持带绿勾满 4 帧（1.20 .. 2.40）后正常触发
-        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 2.00)[0], ())
-        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 2.40)[0], ("ch-clean",))
+        for step in range(2):
+            self.assertEqual(mon.step(clean_frame, fix, {"xysg": fmap}, targets, step * 0.25)[0], ())
+        # 第 3 帧切换成另一种完成形态 -> 重新计数，不能在第 3 帧拼凑触发
+        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 0.50)[0], ())
+        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 0.75)[0], ())
+        # 继续保持带绿勾满 3 帧（0.50 .. 1.00）后正常触发
+        self.assertEqual(mon.step(checked_frame, fix, {"xysg": fmap}, targets, 1.00)[0], ("ch-clean",))
 
     def test_unfinished_challenge_on_lush_green_grass_never_false_triggers_and_enters_cooldown(self):
         grass_map = _make_lush_grass_map(seed=505)
@@ -353,24 +352,24 @@ class ChallengeGreenCheckmarkTests(unittest.TestCase):
 
                 checked_frame = _synthesize_live_frame(grass_map, fix, noise_std=2.0, seed=12)
                 _draw_challenge_icon(checked_frame, icx, icy, check_kind="stroke")
-                # 先喂 3 帧带绿勾（差 1 帧完成）
-                for step in range(3):
-                    self.assertEqual(mon.step(checked_frame, fix, {"xysg": grass_map}, targets, step * 0.40)[0], ())
+                # 先喂 2 帧带绿勾（差 1 帧完成）
+                for step in range(2):
+                    self.assertEqual(mon.step(checked_frame, fix, {"xysg": grass_map}, targets, step * 0.25)[0], ())
 
-                # 第 4 帧为鲜绿草地上的未完成挑战图标（无绿勾）-> 绝不误报，必须判 present 并进入 5s 冷却
+                # 第 3 帧为鲜绿草地上的未完成挑战图标（无绿勾）-> 绝不误报，必须判 present 并进入 1.2s 冷却
                 unfin_frame = _synthesize_live_frame(grass_map, fix, noise_std=2.0, seed=13)
                 _draw_challenge_icon(unfin_frame, icx, icy, check_kind=None)
                 prep = md.prepare_minimap_frame(unfin_frame, fix, grass_map)
                 obs = md.inspect_point_on_prepared(pt, fix, prep)
                 self.assertEqual(obs.status, "present")
 
-                ids, summary = mon.step(unfin_frame, fix, {"xysg": grass_map}, targets, 1.20)
+                ids, summary = mon.step(unfin_frame, fix, {"xysg": grass_map}, targets, 0.50)
                 self.assertEqual(ids, ())
                 self.assertEqual(summary["present"], 1)
 
-                # 冷却期内即使换回带绿勾帧也不触发
-                for step in range(1, 12):
-                    ids, _ = mon.step(checked_frame, fix, {"xysg": grass_map}, targets, 1.20 + step * 0.40)
+                # 冷却期内（0.50 ~ 1.70s）即使换回带绿勾帧也不触发
+                for step in range(1, 5):
+                    ids, _ = mon.step(checked_frame, fix, {"xysg": grass_map}, targets, 0.50 + step * 0.25)
                     self.assertEqual(ids, ())
 
     def test_non_challenge_categories_and_green_interference_or_corner_occlusion_do_not_trigger(self):
@@ -466,15 +465,15 @@ class SafetyGuardsAndWhitelistTests(unittest.TestCase):
                 fix.y + (v - CENTER[1]) * fix.scale,
             )
 
-        # 1. 中心箭头区 (r = 30 < 48) 与临界内侧 (r = 46 < 48)
+        # 1. 中心箭头区 (r = 30 < 38) 与临界内侧 (r = 36 < 38)
         p_inner = pt_at_uv("inner", CENTER[0] + 30, CENTER[1])
-        p_inner_edge = pt_at_uv("inner_edge", CENTER[0], CENTER[1] - 46)
-        # 2. 外环边缘 (r = 98 > 96, r = 112 > 96)
-        p_outer_edge = pt_at_uv("outer_edge", CENTER[0] + 98, CENTER[1])
+        p_inner_edge = pt_at_uv("inner_edge", CENTER[0], CENTER[1] - 36)
+        # 2. 外环边缘 (r = 90 > 88, r = 112 > 88)
+        p_outer_edge = pt_at_uv("outer_edge", CENTER[0] + 90, CENTER[1])
         p_outer = pt_at_uv("outer", CENTER[0], CENTER[1] + 112)
-        # 3. 左上 HUD 按钮邻近区：中心 (72, 102) -> r ≈ 91.6 <= 96，但左边界 72 - 16 = 56 < 61 且 y < 112
-        p_top_left_hud = pt_at_uv("tl_hud", 72, 102)
-        # 4. 左下 HUD 按钮邻近区：中心 (76, 202) -> r ≈ 95.8 <= 96，左下侧圆盘触及左下 HUD 按钮保护区；以及按钮正中心 (50, 235)
+        # 3. 左上 HUD 按钮邻近区：中心 (74, 118) -> r ≈ 83.5 <= 88，但左上侧圆盘触及 (x < 65 & y < 116)
+        p_top_left_hud = pt_at_uv("tl_hud", 74, 118)
+        # 4. 左下 HUD 按钮邻近区：中心 (76, 202) -> r ≈ 95.8 > 88（被外环禁区拦截）；以及按钮正中心 (50, 235)
         p_bottom_left_hud = pt_at_uv("bl_hud", 76, 202)
         p_bottom_left_btn = pt_at_uv("bl_btn", 50, 235)
 
@@ -485,7 +484,7 @@ class SafetyGuardsAndWhitelistTests(unittest.TestCase):
         self.assertEqual(md.inspect_point_on_prepared(p_outer_edge, fix, prep).reason, "outer_ring_zone")
         self.assertEqual(md.inspect_point_on_prepared(p_outer, fix, prep).reason, "outer_ring_zone")
         self.assertEqual(md.inspect_point_on_prepared(p_top_left_hud, fix, prep).reason, "masked_or_fogged")
-        self.assertEqual(md.inspect_point_on_prepared(p_bottom_left_hud, fix, prep).reason, "masked_or_fogged")
+        self.assertEqual(md.inspect_point_on_prepared(p_bottom_left_hud, fix, prep).reason, "outer_ring_zone")
         self.assertEqual(md.inspect_point_on_prepared(p_bottom_left_btn, fix, prep).status, "inconclusive")
         self.assertFalse(md.safe_live_mask()[235, 50])
         self.assertFalse(md.safe_live_mask()[80, 40])
@@ -512,9 +511,10 @@ class SafetyGuardsAndWhitelistTests(unittest.TestCase):
         obs_uncov = md.inspect_point_on_prepared(p_uncov, fix, prep_partial)
         self.assertEqual((obs_uncov.status, obs_uncov.reason), ("inconclusive", "uncovered_reference"))
 
-        # 7. 低匹配分数 (score < MIN_FIX_SCORE) 连续喂 12 帧绝不触发
+        # 7. 极低匹配分数 (score < MIN_FIX_SCORE=0.47) 连续喂 12 帧绝不触发；
+        # 边界中低分 (0.47 <= score < 0.57) 在错位/高误差地形下绝不触发，仅紧密对齐地形才允许放行
         p_valid = pt_at_uv("valid_pos", CENTER[0] + 65, CENTER[1])
-        low_fix = Fix("xysg", 900.0, 900.0, 1.74, 0.53, 0.1)
+        low_fix = Fix("xysg", 900.0, 900.0, 1.74, 0.44, 0.1)
         monitor = md.MinimapDoneMonitor()
         targets = {"xysg": md.RegionTargets([
             p_inner, p_inner_edge, p_outer_edge, p_outer,
@@ -523,6 +523,12 @@ class SafetyGuardsAndWhitelistTests(unittest.TestCase):
         for step in range(12):
             ids, _ = monitor.step(clean_frame, low_fix, {"xysg": fmap}, targets, step * 0.40)
             self.assertEqual(ids, ())
+        # 边界分数 0.51 搭配错位坐标（inlier_mae > LOW_SCORE_MAX_INLIER_MAE）必须被拒
+        borderline_wrong_fix = Fix("xysg", 930.0, 925.0, 1.74, 0.51, 0.1)
+        self.assertIsNone(md.prepare_minimap_frame(clean_frame, borderline_wrong_fix, fmap))
+        # 边界分数 0.51 在真实对齐低纹理地形下（inlier_mae 极低）允许正常通过
+        borderline_true_fix = Fix("xysg", 900.0, 900.0, 1.74, 0.51, 0.1)
+        self.assertIsNotNone(md.prepare_minimap_frame(clean_frame, borderline_true_fix, fmap))
 
         # 正常高分 fix 下，所有禁区点连续喂 10 帧也绝不触发，只有合法安全区点 p_valid 触发
         monitor.reset()
@@ -612,15 +618,15 @@ class SafetyGuardsAndWhitelistTests(unittest.TestCase):
         self.assertIsNone(md.prepare_minimap_frame(bad_frame, fix, fmap))
 
         mon = md.MinimapDoneMonitor()
-        for step in range(3):
-            ids, _ = mon.step(clean_frame, fix, maps, targets, step * 0.40)
+        for step in range(2):
+            ids, _ = mon.step(clean_frame, fix, maps, targets, step * 0.25)
             self.assertEqual(ids, ())
-        # 第 4 帧画面失配 -> 返回 inconclusive 并打断连续计数
-        ids, summary = mon.step(bad_frame, fix, maps, targets, 1.20)
+        # 第 3 帧画面失配 -> 返回 inconclusive 并打断连续计数
+        ids, summary = mon.step(bad_frame, fix, maps, targets, 0.50)
         self.assertEqual(ids, ())
         self.assertEqual(summary["inconclusive"], 1)
-        # 下一帧恢复干净也不能拼凑成第 4 帧触发，必须重新满 4 帧
-        ids, _ = mon.step(clean_frame, fix, maps, targets, 1.60)
+        # 下一帧恢复干净也不能拼凑成第 3 帧触发，必须重新满 3 帧
+        ids, _ = mon.step(clean_frame, fix, maps, targets, 0.75)
         self.assertEqual(ids, ())
 
 
@@ -885,6 +891,287 @@ class WorkerAndUIIntegrationTests(unittest.TestCase):
             self.assertEqual(worker.minimap_done_targets, {})
             emit(("minimap_auto_done", (win.generation, "fls", "c2", app.perf_counter())))
             self.assertEqual(win.done, {"c1"})
+
+
+class RealWorldMinimapRobustnessTests(unittest.TestCase):
+    @staticmethod
+    def _apply_fov_cone_and_rim(frame, start_deg, end_deg, *, cone_alpha=0.26, rim_alpha=0.55):
+        out = frame.astype(np.float32)
+        yy, xx = np.ogrid[:FRAME_SIZE[1], :FRAME_SIZE[0]]
+        rr = np.hypot(xx - CENTER[0], yy - CENTER[1])
+        ang = np.degrees(np.arctan2(yy - CENTER[1], xx - CENTER[0])) % 360.0
+        if start_deg < end_deg:
+            in_cone = (ang >= start_deg) & (ang <= end_deg)
+        else:
+            in_cone = (ang >= start_deg) | (ang <= end_deg)
+        in_cone &= (rr >= 18.0) & (rr <= 95.0)
+        # 模拟游戏真实半透明白色视角扇形（越靠近中心越亮，外侧渐弱）
+        fade = np.clip((100.0 - rr) / 70.0, 0.25, 1.0)
+        w = np.where(in_cone, cone_alpha * fade, 0.0)[:, :, None]
+        out = out * (1.0 - w) + 255.0 * w
+        # 模拟游戏真实圆形小地图外圈半透明羽化（r >= 100 混入亮黄 3D 背景）
+        rim = np.clip((rr - 99.0) / 16.0, 0.0, 1.0) * rim_alpha
+        rim = np.where(rr <= 122.0, rim, 0.0)[:, :, None]
+        bg = np.array([65.0, 205.0, 235.0], dtype=np.float32)
+        out = out * (1.0 - rim) + bg * rim
+        return _draw_minimap_ring(np.clip(out, 0, 255).astype(np.uint8))
+
+    def test_fov_cone_is_inconclusive_without_cooldown_and_does_not_bias_other_sectors(self):
+        fmap = _make_textured_map(seed=701)
+        fix = Fix("fls", 880.0, 840.0, 1.70, 0.86, 0.25)
+        # p_cone 在 225°（左上扇区，位于视角扇形内）；p_edge 紧贴 185° 扇形边界；p_clear 在 45°（右下扇区）
+        p_cone = Point("p-cone", "扇形内乌咪", "乌咪",
+                       fix.x - 46.0 * fix.scale, fix.y - 46.0 * fix.scale)
+        p_edge = Point("p-edge", "扇形边界解谜", "奇波解谜",
+                       fix.x - 52.0 * fix.scale, fix.y - 4.5 * fix.scale)
+        p_clear = Point("p-clear", "扇形外宝箱", "宝箱",
+                        fix.x + 46.0 * fix.scale, fix.y + 46.0 * fix.scale)
+        base = _synthesize_live_frame(
+            fmap, fix, gain=(0.94, 0.96, 0.92), bias=(12, 22, 20),
+            blur_sigma=0.45, noise_std=2.0, seed=17, with_ring=False,
+        )
+        # 1. 游戏常规半透明白色视角扇形（cone_alpha=0.22）：前向建模后扇形内与边界处干净地形均可直接判 absent
+        frame_normal = self._apply_fov_cone_and_rim(base, 185.0, 275.0, cone_alpha=0.22)
+        prep_norm = md.prepare_minimap_frame(frame_normal, fix, fmap)
+        self.assertIsNotNone(prep_norm)
+        self.assertIsNone(prep_norm.fov_cone)
+        self.assertEqual(md.inspect_point_on_prepared(p_cone, fix, prep_norm).status, "absent")
+        self.assertEqual(md.inspect_point_on_prepared(p_edge, fix, prep_norm).status, "absent")
+        self.assertEqual(md.inspect_point_on_prepared(p_clear, fix, prep_norm).status, "absent")
+
+        # 2. 同一半透明扇形内若存在真实图标（即使压在扇形下方泛白），仍必须严格判 present（绝不误消）
+        base_with_icon = base.copy()
+        uc, vc = md.project_to_minimap(p_cone.x, p_cone.y, fix)
+        cv2.circle(base_with_icon, (round(uc), round(vc)), 7, (50, 70, 95), -1, cv2.LINE_AA)
+        cv2.circle(base_with_icon, (round(uc), round(vc)), 5, (75, 195, 240), -1, cv2.LINE_AA)
+        frame_icon_cone = self._apply_fov_cone_and_rim(base_with_icon, 185.0, 275.0, cone_alpha=0.22)
+        prep_icon_cone = md.prepare_minimap_frame(frame_icon_cone, fix, fmap)
+        self.assertIsNotNone(prep_icon_cone)
+        self.assertEqual(md.inspect_point_on_prepared(p_cone, fix, prep_icon_cone).status, "present")
+
+        # 3. 极端强白过曝扇形（cone_alpha=0.58 > 安全建模上限 0.35）：保守回退为 inconclusive/fov_cone，
+        # 不触发 present 冷却，且中途短暂扫过时保留已累计的 absent 计数
+        frame_heavy = self._apply_fov_cone_and_rim(base, 185.0, 275.0, cone_alpha=0.58)
+        frame_rotated = self._apply_fov_cone_and_rim(base, 320.0, 50.0, cone_alpha=0.58)
+        prep_heavy = md.prepare_minimap_frame(frame_heavy, fix, fmap)
+        self.assertIsNotNone(prep_heavy)
+        obs_heavy = md.inspect_point_on_prepared(p_cone, fix, prep_heavy)
+        obs_clear = md.inspect_point_on_prepared(p_clear, fix, prep_heavy)
+        self.assertEqual((obs_heavy.status, obs_heavy.reason), ("inconclusive", "fov_cone"))
+        self.assertEqual((obs_clear.status, obs_clear.reason), ("absent", "clean_terrain"))
+
+        mon = md.MinimapDoneMonitor()
+        targets = {"fls": md.RegionTargets([p_cone])}
+        self.assertEqual(mon.step(frame_rotated, fix, {"fls": fmap}, targets, 0.0)[0], ())
+        self.assertEqual(mon.step(frame_rotated, fix, {"fls": fmap}, targets, 0.25)[0], ())
+        for t in (0.50, 0.75):
+            ids, summary = mon.step(frame_heavy, fix, {"fls": fmap}, targets, t)
+            self.assertEqual(ids, ())
+            self.assertEqual(summary["present"], 0)
+            self.assertEqual(summary["inconclusive"], 1)
+        ids, summary = mon.step(frame_rotated, fix, {"fls": fmap}, targets, 1.00)
+        self.assertEqual(ids, ("p-cone",))
+        self.assertEqual(summary["absent"], 1)
+
+    def test_local_color_drift_nearby_unrelated_icon_and_scale_mismatch_do_not_block_absent(self):
+        fmap = _make_textured_map(seed=702)
+        true_fix = Fix("fls", 900.0, 860.0, 1.70, 0.90, 0.25)
+        # 模拟 WIDE_SCALES 量化误差（真实 1.70，定位锁在 1.74 -> 2.35% 比例误差）
+        quant_fix = Fix("fls", 900.0, 860.0, 1.74, 0.78, 0.20)
+        p_drift = Point("p-drift", "树冠乌咪", "乌咪",
+                        true_fix.x - 64.0 * true_fix.scale, true_fix.y + 8.0 * true_fix.scale)
+        p_neighbor = Point("p-nbr", "圆环星律", "星律",
+                           true_fix.x + 42.0 * true_fix.scale, true_fix.y + 46.0 * true_fix.scale)
+
+        frame = _synthesize_live_frame(
+            fmap, true_fix, gain=(0.95, 0.98, 0.93), bias=(14, 24, 22),
+            blur_sigma=0.45, noise_std=2.0, seed=31,
+        )
+        # 1. 在 p_drift 所在区域叠加平滑局域偏色（模拟黄绿树冠/半透明背景透色 BGR=[-13, +4, -5]）
+        u_d, v_d = md.project_to_minimap(p_drift.x, p_drift.y, true_fix)
+        yy, xx = np.ogrid[:FRAME_SIZE[1], :FRAME_SIZE[0]]
+        blob = np.exp(-((xx - u_d) ** 2 + (yy - v_d) ** 2) / (2.0 * 22.0 ** 2))[:, :, None]
+        drifted = np.clip(
+            frame.astype(np.float32) + blob * np.array([-13.0, 4.0, -5.0], dtype=np.float32),
+            0, 255,
+        ).astype(np.uint8)
+        # 2. 在 p_neighbor 下方 19px 处绘制无关金色巨型图标（外缘距中心 ~14px，模拟石环金色 ? 图标；旧 r=13 会被误伤）
+        u_n, v_n = md.project_to_minimap(p_neighbor.x, p_neighbor.y, true_fix)
+        cv2.circle(drifted, (round(u_n) - 5, round(v_n) + 19), 5, (70, 220, 245), -1, cv2.LINE_AA)
+
+        prep = md.prepare_minimap_frame(drifted, quant_fix, fmap)
+        self.assertIsNotNone(prep)
+        obs_drift = md.inspect_point_on_prepared(p_drift, quant_fix, prep)
+        obs_nbr = md.inspect_point_on_prepared(p_neighbor, quant_fix, prep)
+        self.assertEqual((obs_drift.status, obs_drift.reason), ("absent", "clean_terrain"))
+        self.assertEqual((obs_nbr.status, obs_nbr.reason), ("absent", "clean_terrain"))
+
+        # 同样的局域偏色区域若真的存在未收集图标，仍坚决拦住判 present
+        with_icon = drifted.copy()
+        cv2.circle(with_icon, (round(u_d) + 3, round(v_d) - 2), 7, (235, 238, 242), -1, cv2.LINE_AA)
+        prep_icon = md.prepare_minimap_frame(with_icon, quant_fix, fmap)
+        obs_icon = md.inspect_point_on_prepared(p_drift, quant_fix, prep_icon)
+        self.assertEqual(obs_icon.status, "present")
+
+    def test_mint_green_challenge_checkmark_on_dark_badge_triggers(self):
+        grass_map = _make_lush_grass_map(seed=703)
+        fix = Fix("fls", 700.0, 700.0, 1.70, 0.88, 0.25)
+        pt = Point("ch-mint", "奇波群落", "挑战", 700.0 + 58.0 * 1.70, 700.0 - 8.0 * 1.70)
+        u, v = md.project_to_minimap(pt.x, pt.y, fix)
+        icx, icy = round(u), round(v)
+
+        frame = _synthesize_live_frame(grass_map, fix, noise_std=1.5, seed=41)
+        # 白色挑战主体 + 游戏真实深灰圆底薄荷绿对勾（高 B 分量导致纯 gratio 仅 0.22-0.25）
+        cv2.circle(frame, (icx, icy), 9, (34, 34, 38), -1, cv2.LINE_AA)
+        cv2.circle(frame, (icx, icy), 7, (242, 245, 248), -1, cv2.LINE_AA)
+        bx, by = icx + 8, icy + 9
+        cv2.circle(frame, (bx, by), 5, (48, 56, 52), -1, cv2.LINE_AA)
+        pts = np.array([[bx - 2, by], [bx, by + 2], [bx + 3, by - 2]], dtype=np.int32)
+        cv2.polylines(frame, [pts], False, (176, 232, 122), 2, cv2.LINE_AA)
+
+        prep = md.prepare_minimap_frame(frame, fix, grass_map)
+        obs = md.inspect_point_on_prepared(pt, fix, prep)
+        self.assertEqual((obs.status, obs.reason), ("absent", "challenge_green_check"))
+
+        # 右上象限出现自然翠绿草丛亮点（H≈58, B≈R）时，薄荷绿对勾仍应通过薄荷绿通道象限校验
+        bush_frame = frame.copy()
+        cv2.circle(bush_frame, (icx + 11, icy - 7), 4, (65, 195, 72), -1, cv2.LINE_AA)
+        prep_bush = md.prepare_minimap_frame(bush_frame, fix, grass_map)
+        obs_bush = md.inspect_point_on_prepared(pt, fix, prep_bush)
+        self.assertEqual((obs_bush.status, obs_bush.reason), ("absent", "challenge_green_check"))
+
+        # 但若四象限都出现同类薄荷绿光环（H≈73, B>R+20），仍须拦截为 present
+        mint_aura = frame.copy()
+        cv2.circle(mint_aura, (icx, icy), 13, (176, 232, 122), 2, cv2.LINE_AA)
+        prep_aura = md.prepare_minimap_frame(mint_aura, fix, grass_map)
+        obs_aura = md.inspect_point_on_prepared(pt, fix, prep_aura)
+        self.assertEqual(obs_aura.status, "present")
+
+    def test_adjacent_bright_icon_at_r11_and_smooth_wood_hue_and_green_grass_glyph_guard(self):
+        fmap = _make_lush_grass_map(seed=704)
+        fix = Fix("fls", 720.0, 720.0, 1.70, 0.90, 0.25)
+        p_adj = Point("p-adj", "邻近解谜", "奇波解谜", 720.0 + 58.0 * 1.70, 720.0 - 10.0 * 1.70)
+        p_wood = Point("p-wood", "木桥乌咪", "乌咪", 720.0 - 58.0 * 1.70, 720.0 + 12.0 * 1.70)
+
+        frame = _synthesize_live_frame(
+            fmap, fix, gain=(0.96, 0.98, 0.94), bias=(8, 10, 8),
+            blur_sigma=0.35, noise_std=1.5, seed=52,
+        )
+        # 1. 在 p_adj 左侧 22px 处绘制高亮白色邻近图标（外缘距 p_adj 仅 ~11px），掩码 7x7 滑窗绝不能将外侧高梯度漏入 r<=9
+        u_a, v_a = md.project_to_minimap(p_adj.x, p_adj.y, fix)
+        cv2.circle(frame, (round(u_a) - 21, round(v_a) + 4), 10, (245, 248, 250), -1, cv2.LINE_AA)
+
+        # 2. 在 p_wood 区域叠加大面积平滑暖棕木桥色偏（ΔBGR=[-5, +2, +13]，无新轮廓），仍判 clean_terrain
+        u_w, v_w = md.project_to_minimap(p_wood.x, p_wood.y, fix)
+        yy, xx = np.ogrid[:FRAME_SIZE[1], :FRAME_SIZE[0]]
+        wood_disc = ((xx - u_w) ** 2 + (yy - v_w) ** 2 <= 11.0 ** 2)[:, :, None]
+        wood_f = frame.astype(np.float32)
+        wood_f = np.where(wood_disc, wood_f + np.array([-5.0, 2.0, 13.0], dtype=np.float32), wood_f)
+        # 顺手验证自然绿草高饱和像素 [54, 155, 70] 不会误触发 _glyph_highlight_mask
+        grass_px = np.array([[[54.0, 155.0, 70.0]]], dtype=np.float32)
+        self.assertEqual(int(md._glyph_highlight_mask(grass_px, relaxed=False)[0, 0]), 0)
+        neon_green_px = np.array([[[60.0, 232.0, 64.0]]], dtype=np.float32)
+        self.assertEqual(int(md._glyph_highlight_mask(neon_green_px, relaxed=False)[0, 0]), 1)
+
+        live = np.clip(wood_f, 0, 255).astype(np.uint8)
+        prep = md.prepare_minimap_frame(live, fix, fmap)
+        self.assertIsNotNone(prep)
+        obs_adj = md.inspect_point_on_prepared(p_adj, fix, prep)
+        obs_wood = md.inspect_point_on_prepared(p_wood, fix, prep)
+        self.assertEqual((obs_adj.status, obs_adj.reason), ("absent", "clean_terrain"))
+        self.assertEqual((obs_wood.status, obs_wood.reason), ("absent", "clean_terrain"))
+
+        # 3. 同一木桥区域若角落出现真实偏移小图标，必须被 localized_spike / 残差可靠拦截（绝不误判 absent）
+        icon_frame = live.copy()
+        cv2.circle(icon_frame, (round(u_w) - 7, round(v_w) - 5), 5, (42, 165, 225), -1, cv2.LINE_AA)
+        prep_icon = md.prepare_minimap_frame(icon_frame, fix, fmap)
+        obs_icon = md.inspect_point_on_prepared(p_wood, fix, prep_icon)
+        self.assertNotEqual(obs_icon.status, "absent")
+
+    def test_playable_challenge_reward_chests_trigger_from_checked_parent_and_block_unfinished(self):
+        grass_map = _make_lush_grass_map(seed=705)
+        fix = Fix("fls", 700.0, 700.0, 1.70, 0.90, 0.25)
+
+        # 1. 场景玩法原点宝箱（父级「场景玩法」默认隐藏，自身在帐篷原点 dist=0）
+        sc_x, sc_y = 700.0 + 58.0 * 1.70, 700.0 - 10.0 * 1.70
+        p_scene_parent = Point("worldmap_101.json:1200046", "玩法 20060", "场景玩法", sc_x, sc_y)
+        p_scene_chest = Point("worldmap_101.json:1200046:playable:20060:0", "金质宝箱", "宝箱", sc_x, sc_y)
+
+        # 2. 挑战关联宝箱（父级「挑战」已完成，子宝箱位于父级帐篷北侧 ~16px 处，受帐篷顶边/旗帜重叠）
+        ch_x, ch_y = 700.0 - 52.0 * 1.70, 700.0 + 26.0 * 1.70
+        p_ch_parent = Point("worldmap_101.json:4300003", "保龄球小游戏", "挑战", ch_x, ch_y)
+        p_ch_chest = Point("worldmap_101.json:4300003:playable:20202:28", "金质宝箱", "宝箱",
+                           ch_x - 2.0 * 1.70, ch_y - 16.0 * 1.70)
+        # 普通非 playable 宝箱放在场景玩法帐篷同一位置，绝不能被绿勾误消
+        p_plain_chest = Point("worldmap_101.json:999999", "普通宝箱", "宝箱", sc_x, sc_y)
+
+        idx = POIIndex([p_scene_parent, p_scene_chest, p_ch_parent, p_ch_chest, p_plain_chest])
+        # 父级挑战 4300003 已在 done 中、父级场景玩法默认关闭，build_target_snapshot 仍应保留两者的父级原点映射
+        snap = md.build_target_snapshot({"fls": idx}, {}, {"fls": {p_ch_parent.id}})
+        rt = snap["fls"]
+        self.assertIn(p_scene_chest.id, rt.playable_parents)
+        self.assertIn(p_ch_chest.id, rt.playable_parents)
+        self.assertNotIn(p_plain_chest.id, rt.playable_parents)
+
+        sc_u, sc_v = md.project_to_minimap(sc_x, sc_y, fix)
+        ch_u, ch_v = md.project_to_minimap(ch_x, ch_y, fix)
+
+        def draw_mint_tent(frame, cx, cy, *, checked):
+            icx, icy = round(cx), round(cy)
+            cv2.circle(frame, (icx, icy), 9, (34, 34, 38), -1, cv2.LINE_AA)
+            cv2.circle(frame, (icx, icy), 7, (242, 245, 248), -1, cv2.LINE_AA)
+            # 模拟实机帐篷顶部的白色小旗，向上延伸至 dy=-13
+            cv2.line(frame, (icx, icy - 8), (icx, icy - 13), (242, 245, 248), 2, cv2.LINE_AA)
+            cv2.line(frame, (icx, icy - 13), (icx + 4, icy - 11), (242, 245, 248), 2, cv2.LINE_AA)
+            if checked:
+                bx, by = icx + 8, icy + 9
+                cv2.circle(frame, (bx, by), 5, (48, 56, 52), -1, cv2.LINE_AA)
+                pts = np.array([[bx - 2, by], [bx, by + 2], [bx + 3, by - 2]], dtype=np.int32)
+                cv2.polylines(frame, [pts], False, (176, 232, 122), 2, cv2.LINE_AA)
+
+        # 未完成帐篷（无绿勾）：所有 playable 宝箱与普通宝箱一律判 present，绝不触发
+        unfin_frame = _synthesize_live_frame(grass_map, fix, noise_std=1.5, seed=61)
+        draw_mint_tent(unfin_frame, sc_u, sc_v, checked=False)
+        draw_mint_tent(unfin_frame, ch_u, ch_v, checked=False)
+        prep_unfin = md.prepare_minimap_frame(unfin_frame, fix, grass_map)
+        for pt in (p_scene_chest, p_ch_chest, p_plain_chest):
+            obs = md.inspect_point_on_prepared(pt, fix, prep_unfin, parent_xy=rt.playable_parents.get(pt.id))
+            self.assertEqual(obs.status, "present", pt.id)
+
+        # 已完成帐篷（有薄荷绿勾）：场景玩法宝箱与挑战子宝箱连续 3 帧自动完成，普通非 playable 宝箱仍判 present
+        done_frame = _synthesize_live_frame(grass_map, fix, noise_std=1.5, seed=62)
+        draw_mint_tent(done_frame, sc_u, sc_v, checked=True)
+        draw_mint_tent(done_frame, ch_u, ch_v, checked=True)
+        mon = md.MinimapDoneMonitor()
+        fired = []
+        for step in range(3):
+            ids, _ = mon.step(done_frame, fix, {"fls": grass_map}, snap, step * 0.25)
+            fired.extend(ids)
+        self.assertEqual(set(fired), {p_scene_chest.id, p_ch_chest.id})
+        self.assertNotIn(p_plain_chest.id, fired)
+
+    def test_auto_scale_refinement_recovers_from_locked_wrong_scale(self):
+        fmap = _make_textured_map(seed=706)
+        true_fix = Fix("fls", 900.0, 860.0, 1.71, 0.90, 0.25)
+        # 模拟宽搜索锁在偏差 5-12% 的错误比例（如 1.62 或 1.92），外环点位原本会径向偏移 4-9px 导致失败
+        point = Point("p-outer", "外环星律", "星律",
+                      true_fix.x + 76.0 * true_fix.scale, true_fix.y - 18.0 * true_fix.scale)
+        frame = _synthesize_live_frame(
+            fmap, true_fix, gain=(0.94, 0.96, 0.92), bias=(12, 16, 14),
+            blur_sigma=0.35, noise_std=1.5, seed=77,
+        )
+        targets = {"fls": md.RegionTargets([point])}
+        for wrong_scale in (1.62, 1.92):
+            with self.subTest(wrong_scale=wrong_scale):
+                bad_fix = Fix("fls", 900.0, 860.0, wrong_scale, 0.80, 0.20)
+                mon = md.MinimapDoneMonitor()
+                fired = []
+                for step in range(3):
+                    ids, _ = mon.step(frame, bad_fix, {"fls": fmap}, targets, step * 0.25)
+                    fired.extend(ids)
+                self.assertEqual(fired, ["p-outer"])
+                self.assertIsNotNone(mon._scale_cache)
+                self.assertAlmostEqual(mon._scale_cache[2], true_fix.scale, delta=0.025)
 
 
 if __name__ == "__main__":

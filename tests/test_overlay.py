@@ -111,3 +111,52 @@ class WithdrawnOverlayTests(unittest.TestCase):
         self.assertEqual(draw(1.5), second)
         self.assertNotEqual(draw(1.51, stale=True), second)
         self.assertFalse(capture.visible(overlay.hwnd))
+
+    def test_overlay_hides_done_pins_instead_of_drawing_checkmarks(self):
+        from bsm import overlay as overlay_mod
+        from bsm.poi import POIIndex, Point
+        from bsm.store import UserStore
+        from bsm.ui import MapWindow
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import numpy as np
+
+        done_pt = Point("done-1", "已完成宝箱", "宝箱", 100.0, 100.0)
+        todo_pt = Point("todo-1", "未完成乌咪", "乌咪", 130.0, 100.0)
+
+        # 1. OverlayWindow.draw 绝不把 done 集合里的点画到额外地图底图上
+        ow = self.overlay
+        ow.create()
+        ow.settings["zoom"] = 1.0
+        ow.last_fix = ("fls", (115.0, 100.0), 0)
+        fake_map = SimpleNamespace(display={2: np.full((512, 512, 3), 90, dtype=np.uint8)})
+        pins_cb = Mock(return_value=([done_pt, todo_pt], {done_pt.id}))
+        with patch.object(overlay_mod, "pin", wraps=overlay_mod.pin) as pin_spy:
+            ow.draw(1.0, 180, 180, False, {"fls": fake_map}, pins_cb, 1)
+        called_categories = [(call.args[0], call.args[1]) for call in pin_spy.call_args_list]
+        self.assertEqual(called_categories, [("乌咪", False)])
+
+        # 2. MapWindow.overlay_pins 即使主窗口 hide_done=False 也会直接隐藏已完成点位
+        with TemporaryDirectory() as tmp:
+            store = UserStore(Path(tmp) / "user.json")
+            store.set_done("fls", done_pt.id, True)
+            win = MapWindow.__new__(MapWindow)
+            win.store = store
+            win.region = "fls"
+            win.pois = {"fls": POIIndex([done_pt, todo_pt])}
+            win.hide_done = Mock(get=Mock(return_value=False))
+            win.search_allowed_ids = None
+            points, done = win.overlay_pins("fls", (115.0, 100.0), 1.0, 240, 240)
+            self.assertEqual([p.id for p in points], [todo_pt.id])
+            self.assertEqual(done, {done_pt.id})
+
+    def test_toast_renders_at_bottom_row_without_blocking_center(self):
+        ow = self.overlay
+        ow.create()
+        ow.shown = True
+        ow.show_toast("✓ 自动标记：金质宝箱", 10.0)
+        ow.draw_toast(1.0, 280, 280)
+        bg_left, bg_top, bg_right, bg_bottom = ow.canvas.coords(ow.toast_bg)
+        self.assertGreater(bg_top, 280 * 0.75)
+        self.assertLessEqual(bg_bottom, 280 - 2)
+        self.assertAlmostEqual((bg_left + bg_right) / 2, 140.0, delta=2.0)
