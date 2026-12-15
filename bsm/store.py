@@ -38,6 +38,7 @@ def _stamp():
 def overlay_defaults():
     return {"enabled": False, "x": .025, "y": .32, "w": 0, "h": 0,
             "opacity": .85, "zoom": .5, "exclude_capture": False, "hotkey_footer": False,
+            "hide_when_unreadable": True,
             "hotkey": DEFAULT_OVERLAY_KEY, "done_hotkey": DEFAULT_DONE_KEY}
 
 
@@ -720,7 +721,7 @@ def sanitize(raw):
     overlay = raw.get("overlay")
     if isinstance(overlay, dict):
         target = data["overlay"]
-        for key in ("enabled", "exclude_capture", "hotkey_footer"):
+        for key in ("enabled", "exclude_capture", "hotkey_footer", "hide_when_unreadable"):
             if isinstance(overlay.get(key), bool):
                 target[key] = overlay[key]
         for key, low, high in (("x", 0, 1), ("y", 0, 1), ("opacity", .3, 1), ("zoom", .08, 5)):

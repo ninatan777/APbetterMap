@@ -19,6 +19,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(result["overlay"], {
             "enabled": True, "exclude_capture": False, "x": 0.0, "y": .32,
             "w": 160, "h": 600, "opacity": 1.0, "zoom": .5, "hotkey_footer": False,
+            "hide_when_unreadable": True,
             "hotkey": "Ctrl+Alt+Q", "done_hotkey": "Ctrl+Alt+D"})
         self.assertEqual(sanitize({"overlay": {"hotkey": "ß", "opacity": .1, "w": False}})["overlay"],
                          {**overlay_defaults(), "opacity": .3})

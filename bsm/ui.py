@@ -3231,6 +3231,8 @@ class MapWindow:
                                          background=C.PANEL)
         self.overlay_sweep_button.pack(side="left")
         self.overlay_sweep_button.update_label("显示已扫区域", self.sweep.visible)
+        self.overlay_auto_hide_button = Pill(row(), self.toggle_overlay_auto_hide, background=C.PANEL)
+        self.overlay_auto_hide_button.pack(side="left")
         self.hotkey_footer_button = Pill(row(), self.toggle_hotkey_footer, background=C.PANEL)
         self.hotkey_footer_button.pack(side="left")
         for title, key, notice in (
@@ -3354,6 +3356,8 @@ class MapWindow:
         self.overlay_edit.update_label("锁定" if self.overlay.editing else "调整位置")
         self.overlay_exclude_button.update_label(("● " if cfg["exclude_capture"] else "○ ") + "对截屏隐身",
                                                  cfg["exclude_capture"])
+        auto_hide = cfg.get("hide_when_unreadable", True)
+        self.overlay_auto_hide_button.update_label(("● " if auto_hide else "○ ") + "小地图不可见时自动隐藏", auto_hide)
         footer = cfg["hotkey_footer"]
         self.hotkey_footer_button.update_label(("● " if footer else "○ ") + "悬浮窗显示快捷键提示", footer)
         self.overlay_opacity.set(f"透明度 {cfg['opacity']:.0%}")
@@ -3363,7 +3367,7 @@ class MapWindow:
         self.schedule_save()
         cfg = self.overlay.settings
         state = (cfg["enabled"], self.overlay.editing, cfg["opacity"], cfg["zoom"],
-                 cfg["exclude_capture"], cfg["hotkey_footer"])
+                 cfg["exclude_capture"], cfg["hotkey_footer"], cfg.get("hide_when_unreadable", True))
         if state != getattr(self, "overlay_controls_state", None):
             self.overlay_controls_state = state
             self.sync_overlay_controls()
@@ -3406,6 +3410,11 @@ class MapWindow:
     def toggle_hotkey_footer(self):
         cfg = self.overlay.settings
         cfg["hotkey_footer"] = not cfg["hotkey_footer"]
+        self.overlay_changed()
+
+    def toggle_overlay_auto_hide(self):
+        cfg = self.overlay.settings
+        cfg["hide_when_unreadable"] = not cfg.get("hide_when_unreadable", True)
         self.overlay_changed()
 
     def hotkey_control(self, key):
@@ -4784,6 +4793,10 @@ class MapWindow:
                     self.update_tracker_status(state, level)
                     score = f"匹配 {fix.score:.2f}  ·  " if fix else ""
                     now = perf_counter()
+                    if state == "小地图不可见":
+                        self.overlay.set_minimap_readable(False, now)
+                    elif state != "正在校准小地图":
+                        self.overlay.set_minimap_readable(True, now)
                     self.update_game_window_buttons(state, now)
                     hint = self.search_hint(fix, state, now)
                     if now >= max(self.route_limit_until, self.status_notice_until):

@@ -27,6 +27,7 @@ OVERLAY_MARGIN = 96
 OVERLAY_FRAME_INTERVAL = .030
 OVERLAY_MOTION_DURATION = .16
 OVERLAY_IDLE_INTERVAL = 0.20
+AUTO_HIDE_DELAY = 0.50
 
 
 def draw_lines(image, strokes, center, zoom, width, height):
@@ -146,6 +147,7 @@ class OverlayWindow:
         self.toast = None
         self.hotkey_hint_until = 0
         self.shown_game = None
+        self.unreadable_since = None
 
     def create(self):
         window = self.window = tk.Toplevel(self.master, takefocus=False)
@@ -259,14 +261,21 @@ class OverlayWindow:
             self.apply_style()
         self.changed()
 
-    def hide(self):
+    def hide(self, *, keep_game=False):
         if self.shown:
             capture.show_window(self.hwnd, 0)
             self.shown = False
-            self.shown_game = None
+            if not keep_game:
+                self.shown_game = None
         self.drag = None
         self.wheel_delta = 0
         self.fix_received = self.motion = None
+
+    def set_minimap_readable(self, readable, now):
+        if readable:
+            self.unreadable_since = None
+        elif self.unreadable_since is None:
+            self.unreadable_since = now
 
     def update_motion(self, now, hwnd, fix, heading):
         if fix is None:
@@ -355,6 +364,7 @@ class OverlayWindow:
         self.client = capture.window_client(hwnd) if hwnd and self.settings["enabled"] else None
         if self.failed or not self.client:
             self.overlap = False
+            self.unreadable_since = None
             self.hide()
             return
         self.work_area = monitor_work_area(hwnd)
@@ -384,6 +394,17 @@ class OverlayWindow:
             self.affinity_error = not self.set_affinity(self.hwnd, 0x11 if self.affinity else 0)
         self.overlap = intersects_roi(rect, roi) and (not cfg["exclude_capture"] or self.affinity_error)
         if not show:
+            return
+        auto_hidden = (
+            not self.editing
+            and not self.preview
+            and not self.overlap
+            and cfg.get("hide_when_unreadable", True)
+            and self.unreadable_since is not None
+            and (not self.shown or now - self.unreadable_since >= AUTO_HIDE_DELAY)
+        )
+        if auto_hidden:
+            self.hide(keep_game=True)
             return
         self.apply_opacity()
         if rect != self.rect or not self.shown:

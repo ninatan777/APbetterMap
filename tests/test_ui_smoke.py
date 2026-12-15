@@ -392,6 +392,7 @@ class UISmokeTests(unittest.TestCase):
         self.assertAlmostEqual(cfg["zoom"], before_zoom)
         self.assertEqual(cfg["opacity"], before_opacity)
         for setting, button in (("exclude_capture", w.overlay_exclude_button),
+                                ("hide_when_unreadable", w.overlay_auto_hide_button),
                                 ("hotkey_footer", w.hotkey_footer_button)):
             before = cfg[setting]
             self.press(button)
