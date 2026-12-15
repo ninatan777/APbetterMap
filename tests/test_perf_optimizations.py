@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 import app
-from bsm import automark, capture, config, kibo_catch, locator, migrate, minimap_done as md, mount, overlay, special_kibo, ui, widgets
+from bsm import automark, capture, config, explore, kibo_catch, locator, migrate, minimap_done as md, mount, overlay, special_kibo, sweep, ui, widgets
 from bsm.locator import Fix
 from bsm.poi import POIIndex, Point
 from bsm.store import UserStore, overlay_defaults
@@ -150,6 +150,102 @@ class OverlayPerformanceTests(unittest.TestCase):
         self.assertIsNone(win.overlay_timer)
         win.overlay.draw.assert_called_once()
 
+    def test_overlay_coverage_update_reuses_static_layers_and_stays_pixel_exact(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(lambda: root.winfo_exists() and root.destroy())
+
+        rng = np.random.default_rng(73)
+        disp2 = rng.integers(40, 180, size=(2048, 2048, 3), dtype=np.uint8)
+        fake_map = _FakeOverlayMap(disp2)
+        points = [
+            Point("p1", "宝箱一", "宝箱", 1015.0, 1005.0),
+            Point("p2", "奇波一", "可捕捉奇波", 1045.0, 1020.0),
+        ]
+        preset = {
+            "strokes": [{
+                "color": "#5CC8FF",
+                "label": "1",
+                "points": [(940.0, 960.0), (1020.0, 1000.0), (1090.0, 1040.0)],
+            }]
+        }
+
+        ow = overlay.OverlayWindow(root, {**overlay_defaults(), "enabled": True, "zoom": 0.5}, Mock())
+        ow.window = tk.Toplevel(root)
+        ow.window.withdraw()
+        ow.canvas = tk.Canvas(ow.window, width=260, height=260, highlightthickness=0)
+        ow.canvas.pack()
+        ow.map_item = ow.canvas.create_image(0, 0, anchor="nw")
+        ow.presets = lambda reg: (preset,)
+
+        grid = explore.ExploreGrid()
+        cov_state = [1, True]
+        ow.coverage = lambda reg: (cov_state[0], grid.cells if cov_state[1] else None)
+        pins_mock = Mock(return_value=(points, set()))
+
+        with (patch.object(overlay, "viewport_image", wraps=overlay.viewport_image) as vp_mock,
+              patch.object(ow.preset_viewport, "composite", wraps=ow.preset_viewport.composite) as preset_mock):
+            ow.last_fix = ("fls", (1000.0, 1000.0), 4)
+            ow.draw(1.0, 260, 260, False, {"fls": fake_map}, pins_mock, 1)
+            first_photo = ow.photo
+            self.assertEqual(vp_mock.call_count, 1)
+            self.assertEqual(pins_mock.call_count, 1)
+            self.assertEqual(preset_mock.call_count, 1)
+
+            # 在缓冲区内连续经过未扫区域并刷新覆盖层：零次底图/预设/点位重绘，复用同一 PhotoImage
+            for step in range(1, 6):
+                px = 1000.0 + step * 24.0
+                grid.mark(px, 1000.0 + step * 8.0, 140.0)
+                cov_state[0] += 1
+                ow.last_fix = ("fls", (px, 1000.0 + step * 8.0), 4)
+                ow.draw(1.0 + step * 0.25, 260, 260, False, {"fls": fake_map}, pins_mock, 1)
+                self.assertIs(ow.photo, first_photo)
+                self.assertEqual(vp_mock.call_count, 1)
+                self.assertEqual(pins_mock.call_count, 1)
+                self.assertEqual(preset_mock.call_count, 1)
+
+            # 平滑移动动画期间（now < next_draw）仅覆盖版本变化不打断 30ms 动画节拍
+            ow.motion = (2.94, 0.16, (1100.0, 1030.0), 4)
+            ow.next_draw = 3.0
+            grid.mark(1140.0, 1040.0, 140.0)
+            cov_state[0] += 1
+            prev_key = ow.draw_key
+            ow.draw(2.98, 260, 260, False, {"fls": fake_map}, pins_mock, 1)
+            self.assertEqual(ow.draw_key, prev_key)
+            # 到达下一动画帧时一并应用覆盖层，仍不重建静态层
+            ow.draw(3.01, 260, 260, False, {"fls": fake_map}, pins_mock, 1)
+            self.assertNotEqual(ow.draw_key, prev_key)
+            self.assertEqual(vp_mock.call_count, 1)
+
+            # 局部脏区增量更新后的像素必须与完整重建逐像素一致
+            incremental_arr = np.array(ow.base, dtype=np.int16)
+
+            # 关闭再重新开启「显示已扫区域」：仍复用静态层并准确恢复/还原覆盖着色
+            ow.motion = None
+            cov_state[1] = False
+            cov_state[0] += 1
+            ow.draw(3.5, 260, 260, False, {"fls": fake_map}, pins_mock, 1)
+            self.assertEqual(vp_mock.call_count, 1)
+            self.assertIsNone(ow._cov_mask)
+
+            cov_state[1] = True
+            cov_state[0] += 1
+            ow.draw(3.8, 260, 260, False, {"fls": fake_map}, pins_mock, 1)
+            self.assertEqual(vp_mock.call_count, 1)
+            self.assertIsNotNone(ow._cov_mask)
+
+        ref = overlay.OverlayWindow(root, {**overlay_defaults(), "enabled": True, "zoom": 0.5}, Mock())
+        ref.window = ow.window
+        ref.canvas = ow.canvas
+        ref.map_item = ow.canvas.create_image(0, 0, anchor="nw")
+        ref.presets = ow.presets
+        ref.coverage = ow.coverage
+        ref.last_fix = ("fls", (1000.0, 1000.0), 4)
+        ref.draw(5.0, 260, 260, False, {"fls": fake_map}, pins_mock, 1)
+        ref_arr = np.array(ref.base, dtype=np.int16)
+        self.assertEqual(int(np.abs(incremental_arr - ref_arr).max()), 0)
+        self.assertEqual(int(np.abs(np.array(ow.base, dtype=np.int16) - ref_arr).max()), 0)
+
 
 class MainPanTests(unittest.TestCase):
     def test_dense_pan_reuses_tiles_preserves_hit_order_and_invalidates(self):
@@ -203,6 +299,80 @@ class MainPanTests(unittest.TestCase):
             w.draw_tiles(960, 720, 1, ())
             self.assertIsNone(w.hit(SimpleNamespace(x=80, y=352)))
             self.assertEqual(w.canvas.itemcget(w.ring, "state"), "hidden")
+
+    def test_sweep_coverage_only_avoids_overlay_revision_bump_and_invalidates_local_tiles(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        w = ui.MapWindow.__new__(ui.MapWindow)
+        w.root, w.canvas = root, tk.Canvas(root)
+        w.map_item = w.canvas.create_image(0, 0, anchor="nw")
+        w.ring = w.canvas.create_oval(0, 0, 0, 0)
+        w.region, w.center = "fls", (960, 960)
+        w.pin_items, w.drawing_items, w.map_cache, w.map_view = {}, {}, None, None
+        w.selected = None
+        w.pois = {"fls": POIIndex([])}
+        w.pin_style = lambda: ui.LEGACY_PIN_STYLE
+        w.extra_points = lambda region: ()
+        w.search_allowed_ids = None
+        w.store = SimpleNamespace(data={"filters": {}}, done=lambda region: set())
+        w.hide_done = Mock(get=Mock(return_value=False))
+        w.visible_catches = Mock(return_value=[])
+        w.uncovered_view = Mock(return_value=())
+        w.spawn_view = Mock(return_value=(None, None))
+        w.shown_presets = Mock(return_value=[])
+        w.drawings = Mock(return_value=[])
+        w.region_layers = lambda: (False, False, False)
+        w.maps, w.spawn_cache = {}, None
+        w.sweep = sweep.SweepTracker(enabled=True, visible=True)
+        w.explore_view = lambda reg: (w.sweep.version, w.sweep.grid(reg).cells if (w.sweep.visible and w.sweep.grid(reg).cells.any()) else None)
+        w.sweep_lan_key = "cached"
+        w.overlay_revision = 5
+        w.dirty_layers = w.drawings_dirty = True
+        w.schedule_save = Mock()
+        w.request_draw = Mock()
+        w.sweep_list_next = 99
+
+        # 初始渲染生成整个视口瓦片
+        layer_key0 = (w.sweep.version, False, None, C.name, (False, False, False))
+        w.draw_tiles(960, 720, 1, layer_key0)
+        w.dirty_layers = w.drawings_dirty = False
+        before_photos = {pos: pair[0] for pos, pair in w.map_view.tiles.items()}
+        self.assertGreaterEqual(len(before_photos), 6)
+
+        # 仅覆盖层变化（未扫区域新增记录）：不递增 overlay_revision，也不设置 dirty_layers
+        self.assertTrue(w.sweep.record("fls", 560.0, 680.0, mono=10.0, mounted=False))
+        w.sweep_changed(save=False, coverage_only=True)
+        self.assertEqual(w.overlay_revision, 5)
+        self.assertFalse(w.dirty_layers)
+
+        # 主地图重绘时仅刷新受新增覆盖圆影响的局部瓦片，远处瓦片保持缓存复用
+        layer_key1 = (w.sweep.version, False, None, C.name, (False, False, False))
+        w.draw_tiles(960, 720, 1, layer_key1)
+        after_photos = {pos: pair[0] for pos, pair in w.map_view.tiles.items()}
+        reused = [pos for pos in before_photos if pos in after_photos and after_photos[pos] is before_photos[pos]]
+        refreshed = [pos for pos in before_photos if pos in after_photos and after_photos[pos] is not before_photos[pos]]
+        self.assertGreater(len(refreshed), 0)
+        self.assertGreater(len(reused), 0)
+
+        # 关闭「显示已扫区域」后，新增覆盖不再触发任何主地图瓦片刷新
+        w.sweep.set_visible(False)
+        w.dirty_layers = True
+        layer_key2 = (w.sweep.version, False, None, C.name, (False, False, False))
+        w.draw_tiles(960, 720, 1, layer_key2)
+        w.dirty_layers = False
+        hidden_photos = {pos: pair[0] for pos, pair in w.map_view.tiles.items()}
+        self.assertTrue(w.sweep.record("fls", 960.0, 960.0, mono=11.0, mounted=False))
+        w.sweep_changed(save=False, coverage_only=True)
+        layer_key3 = (w.sweep.version, False, None, C.name, (False, False, False))
+        w.draw_tiles(960, 720, 1, layer_key3)
+        for pos, photo in hidden_photos.items():
+            self.assertIs(w.map_view.tiles[pos][0], photo)
+
+        # 非 coverage_only 更新（如抓捕记录/清空）仍正常递增 overlay_revision
+        w.sweep_changed()
+        self.assertEqual(w.overlay_revision, 6)
+        self.assertTrue(w.dirty_layers)
 
 
 class MainWindowOcclusionTests(unittest.TestCase):

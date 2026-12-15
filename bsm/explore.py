@@ -1,5 +1,6 @@
 """Explore grid and playable-area estimate."""
 import base64
+from functools import lru_cache
 import logging
 import math
 import os
@@ -9,7 +10,7 @@ import zlib
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageColor
 
 from . import fsutil
 from .mapdata import SIZE
@@ -23,6 +24,9 @@ DEFAULT_SCALE = 1.74
 MAX_JUMP = 400
 SAVE_DELAY = 30
 COVERAGE_ALPHA = .30
+HALO_COLOR = (16, 21, 31)
+HALO_ALPHA = .55
+_KERNEL_3 = np.ones((3, 3), np.uint8)
 
 
 # 玩家反馈游戏内扫描范围约 100 米；可在「刷奇波」页调整。
@@ -181,20 +185,105 @@ class ExploreGrid:
             self.changed()
 
 
-def tint_image(image, cells, center, zoom, width, height, offset, color):
-    """在地图上标出已扫区域：半透明暖色填充 + 带深色描边的亮色轮廓，边缘平滑（不再是方格锯齿）。"""
+def _rgb_tuple(color):
+    if isinstance(color, str):
+        return ImageColor.getrgb(color)[:3]
+    return int(color[0]), int(color[1]), int(color[2])
+
+
+@lru_cache(maxsize=16)
+def _blend_lut(color, alpha):
+    lut = np.empty((256, 1, 3), dtype=np.uint8)
+    values = np.arange(256, dtype=np.float32)
+    inv = 1.0 - alpha
+    for channel in range(3):
+        lut[:, 0, channel] = np.clip(values * inv + color[channel] * alpha + 0.5, 0, 255).astype(np.uint8)
+    return lut
+
+
+def coverage_mask(cells, center, zoom, width, height, offset=(0, 0), size=None):
+    """把已扫格子裁剪到可视范围并平滑放大为二值覆盖遮罩（0/255），空白返回 None。"""
     if cells is None:
-        return image
+        return None
+    out_w, out_h = size if size is not None else (width, height)
+    if out_w <= 0 or out_h <= 0:
+        return None
     step = 1 / (CELL * zoom)
     left = center[0] / CELL + (offset[0] + .5 - width / 2) * step - .5
     top = center[1] / CELL + (offset[1] + .5 - height / 2) * step - .5
-    transform = np.array(((step, 0, left), (0, step, top)), dtype=np.float32)
-    # 先在格子空间里轻微模糊，再线性放大并取阈值，得到圆润的边界
-    soft = cv2.GaussianBlur(cells, (0, 0), 1.0)
-    mask = cv2.warpAffine(soft, transform, image.size, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
-    if not cv2.countNonZero(mask):
+    c0 = max(0, math.floor(left) - 4)
+    r0 = max(0, math.floor(top) - 4)
+    c1 = min(SIDE, math.ceil(left + out_w * step) + 5)
+    r1 = min(SIDE, math.ceil(top + out_h * step) + 5)
+    if c0 >= c1 or r0 >= r1:
+        return None
+    sub = cells[r0:r1, c0:c1]
+    if not cv2.countNonZero(sub):
+        return None
+    # 先在可视格子窗口内轻微模糊，再线性放大并取阈值，得到圆润边界（与整图模糊在可视区一致）
+    soft = cv2.GaussianBlur(sub, (0, 0), 1.0)
+    transform = np.array(((step, 0, left - c0), (0, step, top - r0)), dtype=np.float32)
+    mask = cv2.warpAffine(soft, transform, (out_w, out_h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    _, inside = cv2.threshold(mask, 109, 255, cv2.THRESH_BINARY)
+    return inside if cv2.countNonZero(inside) else None
+
+
+def coverage_dirty_box(previous, current, width, height, pad=6):
+    """计算前后两帧覆盖遮罩的差异包围盒（外扩 pad 像素覆盖描边与光晕），无变化返回 None。"""
+    if previous is None and current is None:
+        return None
+    if previous is None or current is None:
+        ref = current if current is not None else previous
+        x, y, w, h = cv2.boundingRect(ref)
+    else:
+        diff = cv2.bitwise_xor(current, previous)
+        x, y, w, h = cv2.boundingRect(diff)
+    if w == 0 or h == 0:
+        return None
+    return max(0, x - pad), max(0, y - pad), min(width, x + w + pad), min(height, y + h + pad)
+
+
+def compose_coverage_box(dst, terrain, fg, inside, color, box):
+    """仅在局部脏区 box 内把底图 + 已扫覆盖（填充/描边/光晕）+ 前景图标层合成为 RGB。"""
+    ux0, uy0, ux1, uy1 = box
+    bh, bw = terrain.shape[:2]
+    out = dst[uy0:uy1, ux0:ux1]
+    np.copyto(out, terrain[uy0:uy1, ux0:ux1])
+    if inside is not None:
+        # 形态学运算外扩 2 像素，确保局部脏区边界的轮廓与整图计算完全一致
+        mx0, my0 = max(0, ux0 - 2), max(0, uy0 - 2)
+        mx1, my1 = min(bw, ux1 + 2), min(bh, uy1 + 2)
+        ins_w = inside[my0:my1, mx0:mx1]
+        if cv2.countNonZero(ins_w):
+            rgb = _rgb_tuple(color)
+            ox0, oy0 = ux0 - mx0, uy0 - my0
+            ox1, oy1 = ux1 - mx0, uy1 - my0
+            ins = ins_w[oy0:oy1, ox0:ox1]
+            if cv2.countNonZero(ins):
+                cv2.copyTo(cv2.LUT(out, _blend_lut(rgb, COVERAGE_ALPHA)), ins, out)
+            edge_w = cv2.morphologyEx(ins_w, cv2.MORPH_GRADIENT, _KERNEL_3)
+            halo_w = cv2.dilate(edge_w, _KERNEL_3)
+            edge = edge_w[oy0:oy1, ox0:ox1]
+            halo = halo_w[oy0:oy1, ox0:ox1]
+            if cv2.countNonZero(halo):
+                cv2.copyTo(cv2.LUT(out, _blend_lut(HALO_COLOR, HALO_ALPHA)), halo, out)
+            if cv2.countNonZero(edge):
+                out[edge != 0] = rgb
+    if fg is not None:
+        fg_sub = fg[uy0:uy1, ux0:ux1]
+        fg_a = fg_sub[..., 3]
+        if cv2.countNonZero(fg_a):
+            ys, xs = np.nonzero(fg_a)
+            a = fg_a[ys, xs, None].astype(np.uint16)
+            out[ys, xs] = ((fg_sub[ys, xs, :3].astype(np.uint16) * a
+                            + out[ys, xs].astype(np.uint16) * (255 - a) + 127) // 255).astype(np.uint8)
+
+
+def tint_image(image, cells, center, zoom, width, height, offset, color):
+    """在地图上标出已扫区域：半透明暖色填充 + 带深色描边的亮色轮廓，边缘平滑（不再是方格锯齿）。"""
+    inside = coverage_mask(cells, center, zoom, width, height, offset, image.size)
+    if inside is None:
         return image
-    inside = np.where(mask >= 110, 255, 0).astype(np.uint8)
     # 只处理覆盖区所在的那一块（外扩几像素留给描边），避免每帧在整张图上做形态学运算
     x, y, w, h = cv2.boundingRect(inside)
     if w == 0 or h == 0:
@@ -202,12 +291,24 @@ def tint_image(image, cells, center, zoom, width, height, offset, color):
     x0, y0 = max(0, x - 4), max(0, y - 4)
     x1, y1 = min(image.width, x + w + 4), min(image.height, y + h + 4)
     box = (x0, y0, x1, y1)
-    inside = inside[y0:y1, x0:x1]
+    ins = inside[y0:y1, x0:x1]
+    if image.mode == "RGB":
+        rgb = _rgb_tuple(color)
+        arr = np.array(image.crop(box), dtype=np.uint8)
+        cv2.copyTo(cv2.LUT(arr, _blend_lut(rgb, COVERAGE_ALPHA)), ins, arr)
+        edge = cv2.morphologyEx(ins, cv2.MORPH_GRADIENT, _KERNEL_3)
+        halo = cv2.dilate(edge, _KERNEL_3)
+        if cv2.countNonZero(halo):
+            cv2.copyTo(cv2.LUT(arr, _blend_lut(HALO_COLOR, HALO_ALPHA)), halo, arr)
+        if cv2.countNonZero(edge):
+            arr[edge != 0] = rgb
+        image.paste(Image.fromarray(arr, "RGB"), box[:2])
+        return image
     region = image.crop(box)
-    region.paste(color, (0, 0, *region.size), Image.fromarray((inside * COVERAGE_ALPHA).astype(np.uint8)))
-    edge = cv2.morphologyEx(inside, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
-    halo = cv2.dilate(edge, np.ones((3, 3), np.uint8))
-    region.paste((16, 21, 31), (0, 0, *region.size), Image.fromarray((halo * .55).astype(np.uint8)))
+    region.paste(color, (0, 0, *region.size), Image.fromarray((ins * COVERAGE_ALPHA).astype(np.uint8)))
+    edge = cv2.morphologyEx(ins, cv2.MORPH_GRADIENT, _KERNEL_3)
+    halo = cv2.dilate(edge, _KERNEL_3)
+    region.paste(HALO_COLOR, (0, 0, *region.size), Image.fromarray((halo * HALO_ALPHA).astype(np.uint8)))
     region.paste(color, (0, 0, *region.size), Image.fromarray(edge))
     image.paste(region, box[:2])
     return image

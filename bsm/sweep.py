@@ -12,7 +12,7 @@ import uuid
 import cv2
 import numpy as np
 
-from .explore import ExploreGrid, cell_point, playable_mask, scan_radius
+from .explore import CELL, ExploreGrid, cell_point, playable_mask, scan_radius
 from .imageio import imwrite_any
 from .mapdata import ROOT, SIZE
 from .render import METERS_PER_PIXEL, PALETTES, spawn_overlay_png
@@ -205,6 +205,7 @@ class SweepTracker:
         self._last_fix = None
         self._last_version_mono = -math.inf
         self._pending_coverage = False
+        self._dirty_bounds = {}
         self._cleared_today = {}
 
     @classmethod
@@ -243,6 +244,7 @@ class SweepTracker:
         self._last_fix = None
         self._last_version_mono = -math.inf
         self._pending_coverage = False
+        self._dirty_bounds.clear()
         self.version += 1
         return True
 
@@ -288,8 +290,21 @@ class SweepTracker:
         version = grid.version
         grid.mark_segment(previous, point, radius)
         self._last_fix = region, point, t
-        self._pending_coverage |= grid.version != version
+        if grid.version != version:
+            self._pending_coverage = True
+            pad = radius + CELL * 5
+            x0, y0 = min(previous[0], point[0]) - pad, min(previous[1], point[1]) - pad
+            x1, y1 = max(previous[0], point[0]) + pad, max(previous[1], point[1]) + pad
+            existing = self._dirty_bounds.get(region)
+            if existing is None:
+                self._dirty_bounds[region] = (x0, y0, x1, y1)
+            else:
+                self._dirty_bounds[region] = (min(existing[0], x0), min(existing[1], y0),
+                                              max(existing[2], x1), max(existing[3], y1))
         return self.flush_coverage(t) or reset
+
+    def consume_dirty_bounds(self, region):
+        return self._dirty_bounds.pop(region, None)
 
     def can_undo_clear(self, region):
         return (region, self.day) in self._cleared_today
@@ -302,6 +317,7 @@ class SweepTracker:
         self._cleared_today[region, self.day] = encoded
         grid.reset()
         self._last_fix = None
+        self._dirty_bounds.pop(region, None)
         self.version += 1
         return True
 
@@ -309,6 +325,7 @@ class SweepTracker:
         if not self.can_undo_clear(region):
             return False
         self.grid(region).merge(self._cleared_today.pop((region, self.day)))
+        self._dirty_bounds.pop(region, None)
         self.version += 1
         return True
 

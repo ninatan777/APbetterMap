@@ -202,6 +202,20 @@ class MapTiles:
         self.tiles.clear()
         self.icons.clear()
 
+    def invalidate_bounds(self, box, zoom):
+        if not self.tiles or box is None:
+            return
+        x0, y0, x1, y1 = box
+        size = MAP_TILE_SIZE
+        left = math.floor(x0 * zoom) - 12
+        top = math.floor(y0 * zoom) - 12
+        right = math.ceil(x1 * zoom) + 12
+        bottom = math.ceil(y1 * zoom) + 12
+        for pos in list(self.tiles):
+            tx, ty = pos
+            if (tx + 1) * size > left and tx * size < right and (ty + 1) * size > top and ty * size < bottom:
+                del self.tiles[pos]
+
     def pan(self, center, zoom, width, height, paint):
         size = MAP_TILE_SIZE
         old = (self.left, self.top) if self.tiles else None
@@ -1194,12 +1208,15 @@ class MapWindow:
         self.set_list(self.sweep_list, points, [p.name for p in points],
                       [f"{distance(p) * METERS_PER_PIXEL[self.region]:.0f} 米" for p in points])
 
-    def sweep_changed(self, *, save=True):
+    def sweep_changed(self, *, save=True, coverage_only=False):
         self.sweep_lan_key = None
         if save:
             self.schedule_save()
-        self.dirty_layers = True
-        self.overlay_revision += 1
+        if not coverage_only:
+            self.dirty_layers = True
+            self.overlay_revision += 1
+            if hasattr(self, "sweep") and hasattr(self.sweep, "_dirty_bounds"):
+                self.sweep._dirty_bounds.clear()
         self.request_draw()
         if save:
             self.sweep_list_next = 0
@@ -4723,7 +4740,10 @@ class MapWindow:
                     day = self.sweep.day
                     if self.sweep.record(
                             fix.region, fix.x, fix.y, mono=sampled, mounted=mounted):
-                        self.sweep_changed(save=day != self.sweep.day)
+                        if day != self.sweep.day:
+                            self.sweep_changed()
+                        else:
+                            self.sweep_changed(save=False, coverage_only=True)
                 elif event == "mount_state":
                     generation, mounted = payload
                     if generation == self.generation:
@@ -4771,12 +4791,6 @@ class MapWindow:
             now = perf_counter()
             self.expire_search_hint(now)
             self.refresh_daily_explore(now)
-            if self.current_tab == "sweep" and now >= self.sweep_list_next:
-                self.sweep_list_next = now + 1
-                self.refresh_sweep_ui()
-            elif self.current_tab == "routes" and now >= self.sweep_list_next:
-                self.sweep_list_next = now + 1
-                self.refresh_routes_ui()
             self.poll_overlay(now)
             self.poll_lan(now)
             self.poll_update()
@@ -4784,8 +4798,6 @@ class MapWindow:
             if (self.migration_card is not None and not self.migration_card_manual
                     and self.store.has_progress()):
                 self.close_migration_card()
-            if self.current_tab == "nearby":
-                self.refresh_nearby()
             deferred = _should_defer_draw(self)
             was_deferred = bool(getattr(self, "draw_deferred", False))
             if deferred:
@@ -4795,6 +4807,7 @@ class MapWindow:
             else:
                 if was_deferred:
                     self.draw_deferred = False
+                    self.sweep_list_next = 0
                     if self.fix and self.follow:
                         self.center = self.fix.x, self.fix.y
                     self.request_draw()
@@ -4806,6 +4819,14 @@ class MapWindow:
                         else:
                             self.center = self.center[0]+dx*.33, self.center[1]+dy*.33
                         self.request_draw()
+                if self.current_tab == "sweep" and now >= self.sweep_list_next:
+                    self.sweep_list_next = now + 1
+                    self.refresh_sweep_ui()
+                elif self.current_tab == "routes" and now >= self.sweep_list_next:
+                    self.sweep_list_next = now + 1
+                    self.refresh_routes_ui()
+                if self.current_tab == "nearby":
+                    self.refresh_nearby()
         finally:
             self.poll_timer = self.root.after(40, self.poll)
 
@@ -4813,7 +4834,7 @@ class MapWindow:
         if self.sweep.ensure_fresh_day():
             self.sweep_changed()
         elif self.sweep.flush_coverage(now):
-            self.sweep_changed(save=False)
+            self.sweep_changed(save=False, coverage_only=True)
         if any(grid.save_due is not None and now >= grid.save_due for grid in self.sweep.grids.values()):
             self.schedule_save()
 
@@ -4834,24 +4855,55 @@ class MapWindow:
             self.map_view = MapTiles(self.canvas, self.map_item)
         view = self.map_view
         if self.map_cache != key or self.dirty_layers or self.drawings_dirty:
-            view.clear()
-            self.map_cache = key
-            view.catches = self.visible_catches(region)
+            coverage_only_update = (
+                self.map_cache is not None
+                and not self.dirty_layers
+                and not self.drawings_dirty
+                and isinstance(layer_key, tuple)
+                and len(layer_key) == 5
+                and isinstance(self.map_cache[3], tuple)
+                and len(self.map_cache[3]) == 5
+                and self.map_cache[0] == region
+                and self.map_cache[1] is data
+                and self.map_cache[2] == zoom
+                and self.map_cache[4] == editing
+                and self.map_cache[3][1:] == layer_key[1:]
+                and not layer_key[1]
+            )
+            sweep = getattr(self, "sweep", None)
+            if coverage_only_update:
+                cells = self.explore_view(region)[1]
+                dirty_box = sweep.consume_dirty_bounds(region) if hasattr(sweep, "consume_dirty_bounds") else None
+                if view.cells is None and cells is None:
+                    pass
+                elif dirty_box is not None and cells is not None:
+                    view.cells = cells
+                    view.invalidate_bounds(dirty_box, zoom)
+                else:
+                    view.clear()
+                    view.cells = cells
+                self.map_cache = key
+            else:
+                view.clear()
+                if hasattr(sweep, "consume_dirty_bounds"):
+                    sweep.consume_dirty_bounds(region)
+                self.map_cache = key
+                view.catches = self.visible_catches(region)
 
-            def bounds(strokes):
-                points = [p for stroke in strokes for p in stroke["points"]]
-                if not points:
-                    return 0, 0, 0, 0
-                xs, ys = zip(*points)
-                return min(xs)*zoom, min(ys)*zoom, max(xs)*zoom, max(ys)*zoom
+                def bounds(strokes):
+                    points = [p for stroke in strokes for p in stroke["points"]]
+                    if not points:
+                        return 0, 0, 0, 0
+                    xs, ys = zip(*points)
+                    return min(xs)*zoom, min(ys)*zoom, max(xs)*zoom, max(ys)*zoom
 
-            view.presets = [(p, bounds(p["strokes"])) for p in self.shown_presets(region)]
-            view.strokes = [] if editing else [(s, bounds([s])) for s in self.drawings()]
-            view.cells = self.explore_view(region)[1]
-            view.uncovered = self.uncovered_view(region, zoom)
-            view.spawn = self.spawn_view(region)[1]
-            view.layers = self.region_layers()
-            view.style = self.pin_style()
+                view.presets = [(p, bounds(p["strokes"])) for p in self.shown_presets(region)]
+                view.strokes = [] if editing else [(s, bounds([s])) for s in self.drawings()]
+                view.cells = self.explore_view(region)[1]
+                view.uncovered = self.uncovered_view(region, zoom)
+                view.spawn = self.spawn_view(region)[1]
+                view.layers = self.region_layers()
+                view.style = self.pin_style()
         size = MAP_TILE_SIZE
 
         def paint(left, top):
