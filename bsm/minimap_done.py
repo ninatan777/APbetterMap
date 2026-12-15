@@ -116,6 +116,7 @@ _MINIMAP_ANG = (
 _FOV_ANG_1DEG = (np.floor(_MINIMAP_ANG).astype(np.int32) % 360)
 _FOV_BIN_DEG = 5.0
 _FOV_N_BINS = 72
+_FOV_WINDOWS = (np.arange(_FOV_N_BINS)[:, None] + np.arange(_FOV_N_BINS)) % _FOV_N_BINS
 _FOV_ANG_BIN = (np.floor(_MINIMAP_ANG / _FOV_BIN_DEG).astype(np.int32) % _FOV_N_BINS)
 _FOV_RING = (_MINIMAP_R >= 26.0) & (_MINIMAP_R <= 78.0)
 
@@ -485,22 +486,22 @@ class GameIconTemplates:
             if x1 - x0 < tw or y1 - y0 < th:
                 continue
             live_roi = live_bgr[y0:y1, x0:x1]
-            pred_roi = pred_bgr[y0:y1, x0:x1]
             live_scores = cv2.matchTemplate(live_roi, tpl_bgr, cv2.TM_CCOEFF_NORMED, mask=tpl_mask)
             valid = np.isfinite(live_scores) & (live_scores <= 1.001)
             if not np.any(valid):
                 continue
             cleaned = np.where(valid, live_scores, -1.0)
             _, peak, _, (px, py) = cv2.minMaxLoc(cleaned)
-            if peak <= 0:
+            # Low scores still veto clean_smooth_hue, but cannot yield a center or hit.
+            best_score = max(best_score, float(peak))
+            if peak < min(TEMPLATE_CENTER_SCORE, TEMPLATE_PRESENT_SCORE):
                 continue
+            pred_roi = pred_bgr[y0:y1, x0:x1]
             pred_scores = cv2.matchTemplate(pred_roi, tpl_bgr, cv2.TM_CCOEFF_NORMED, mask=tpl_mask)
             ref_val = float(pred_scores[py, px])
             if not math.isfinite(ref_val) or ref_val > 1.001:
                 ref_val = 0.0
             gain = peak - max(0.0, ref_val)
-            if peak > best_score:
-                best_score = float(peak)
             live_crop = live_roi[py:py + th, px:px + tw].astype(np.float32)
             pred_crop = pred_roi[py:py + th, px:px + tw].astype(np.float32)
             color_diff = float(np.max(np.abs(live_crop - pred_crop), axis=2)[tpl_mask > 0].mean())
@@ -521,7 +522,7 @@ def _color_gradient(bgr_float):
     """计算三通道各自 Sobel 梯度幅值的逐像素最大值，捕获等亮度异色及暗色图标轮廓。"""
     gx = cv2.Sobel(bgr_float, cv2.CV_32F, 1, 0)
     gy = cv2.Sobel(bgr_float, cv2.CV_32F, 0, 1)
-    return cv2.magnitude(gx, gy).max(axis=2)
+    return _max3(cv2.magnitude(gx, gy))
 
 
 def _glyph_highlight_mask(bgr_float, *, relaxed=False):
@@ -578,36 +579,22 @@ def _detect_fov_cone_mask(live_blur_u8, pred_blur_u8, terrain_mask):
     bin_vals = np.where(valid, sums / np.maximum(counts, 1), np.nan)
 
     win = 18  # 18 * 5° = 90°
-    best_start = -1
-    best_excess = 0.0
-    best_bg = 0.0
-    for start in range(_FOV_N_BINS):
-        w_idx = [(start + k) % _FOV_N_BINS for k in range(win)]
-        r_idx = [(start + k) % _FOV_N_BINS for k in range(win, _FOV_N_BINS)]
-        wv = bin_vals[w_idx]
-        rv = bin_vals[r_idx]
-        wv = wv[np.isfinite(wv)]
-        rv = rv[np.isfinite(rv)]
-        if len(wv) < 12 or len(rv) < 20:
-            continue
-        bg = float(np.median(rv))
-        excess = float(np.mean(wv) - bg)
-        if int(np.count_nonzero(wv >= bg + 5.5)) >= 12 and excess > best_excess:
-            best_excess = excess
-            best_start = start
-            best_bg = bg
-
-    if best_start < 0 or best_excess < 7.5:
+    # All circular windows at once. At least 36 bins are valid, so even
+    # sectors across the 0° seam leave at least 18 background samples.
+    windows = bin_vals[_FOV_WINDOWS]
+    sector, rest = windows[:, :win], windows[:, win:]
+    bg = np.nanmedian(rest, axis=1)
+    support = np.count_nonzero(sector >= bg[:, None] + 5.5, axis=1)
+    enough = (support >= 12) & (np.isfinite(rest).sum(axis=1) >= 20)
+    if not enough.any():
         return None
-
-    # 从最佳 90° 窗内最亮核心向两侧收敛/扩展至真实扇形边缘（允许跨越最多 1 个缺失角向槽）
-    thresh = best_bg + 5.5
-    win_indices = [(best_start + k) % _FOV_N_BINS for k in range(win)]
-    seed_offset = max(
-        range(win),
-        key=lambda k: bin_vals[win_indices[k]] if np.isfinite(bin_vals[win_indices[k]]) else -1e9,
-    )
-    seed = win_indices[seed_offset]
+    means = np.nansum(sector, axis=1) / np.maximum(1, np.isfinite(sector).sum(axis=1))
+    excess = np.where(enough, means - bg, -np.inf)
+    best_start = int(np.argmax(excess))
+    if excess[best_start] < 7.5:
+        return None
+    thresh = bg[best_start] + 5.5
+    seed = (best_start + int(np.nanargmax(sector[best_start]))) % _FOV_N_BINS
 
     def walk(direction):
         cur = seed
@@ -650,9 +637,11 @@ def _fit_fov_cone_alpha(live_blur_u8, pred_blur_u8, terrain_mask, fov_cone):
     if int(np.count_nonzero(cone_m)) < 300:
         return None
     roi_m = terrain_mask & (_MINIMAP_R >= 26.0) & (_MINIMAP_R <= 104.0)
-    l_f = live_blur_u8[roi_m].astype(np.float32)
-    p_f = pred_blur_u8[roi_m].astype(np.float32)
-    a_vals = np.clip(((l_f - p_f) / np.maximum(36.0, 255.0 - p_f)).mean(axis=1), -0.15, 0.55)
+    indices = np.flatnonzero(roi_m)
+    l_f = live_blur_u8.reshape(-1, 3)[indices].astype(np.float32)
+    p_f = pred_blur_u8.reshape(-1, 3)[indices].astype(np.float32)
+    b, g, r = ((l_f - p_f) / np.maximum(36.0, 255.0 - p_f)).T
+    a_vals = np.clip((b + g + r) / 3.0, -0.15, 0.55)
 
     present_deg = np.bincount(_FOV_ANG_1DEG[cone_m], minlength=360) > 0
     if present_deg.all() or not present_deg.any():
@@ -667,8 +656,8 @@ def _fit_fov_cone_alpha(live_blur_u8, pred_blur_u8, terrain_mask, fov_cone):
         return None
 
     # 内缩 12° 取扇形核心区，按 4px 径向分箱中值拟合单调递减 alpha_r(r)
-    roi_r = _MINIMAP_R[roi_m]
-    roi_ang = _MINIMAP_ANG[roi_m]
+    roi_r = _MINIMAP_R.ravel()[indices]
+    roi_ang = _MINIMAP_ANG.ravel()[indices]
     core_lo = (rough_lo + 12.0) % 360.0
     core_hi = (rough_hi - 12.0) % 360.0
     in_core = (
@@ -699,8 +688,9 @@ def _fit_fov_cone_alpha(live_blur_u8, pred_blur_u8, terrain_mask, fov_cone):
 
     # 仅在粗边界两侧 [-12°, +24°] 窗口内做 1° 分箱中值精定位 50% 过渡射线角度
     in_band = (roi_r >= 30.0) & (roi_r <= 70.0)
-    b_ang = _FOV_ANG_1DEG[roi_m][in_band]
-    b_r = np.clip(np.rint(roi_r[in_band]).astype(np.int32), 0, 180)
+    band_indices = indices[in_band]
+    b_ang = _FOV_ANG_1DEG.ravel()[band_indices]
+    b_r = _MINIMAP_R_INT.ravel()[band_indices]
     b_norm = a_vals[in_band] / np.maximum(0.04, alpha_r[b_r])
 
     def refine_edge(approx_deg, inward_sign):
@@ -710,17 +700,18 @@ def _fit_fov_cone_alpha(live_blur_u8, pred_blur_u8, terrain_mask, fov_cone):
         near = deg_set[b_ang]
         na = b_ang[near]
         nv = b_norm[near]
-        pts = []
+        previous = None
         for k, d in zip(range(-12, 24), degs):
             sel = nv[na == d]
-            if len(sel) >= 4:
-                pts.append((k, float(np.median(sel))))
-        for i in range(len(pts) - 1):
-            k0, v0 = pts[i]
-            k1, v1 = pts[i + 1]
-            if v0 < 0.5 <= v1 and (k1 - k0) <= 5:
-                frac = (0.5 - v0) / max(1e-3, v1 - v0)
-                return (approx_deg + (k0 + frac * (k1 - k0)) * inward_sign) % 360.0
+            if len(sel) < 4:
+                continue
+            value = float(np.median(sel))
+            if previous is not None:
+                k0, v0 = previous
+                if v0 < 0.5 <= value and k - k0 <= 5:
+                    frac = (0.5 - v0) / max(1e-3, value - v0)
+                    return (approx_deg + (k0 + frac * (k - k0)) * inward_sign) % 360.0
+            previous = k, value
         return approx_deg
 
     edge_lo = refine_edge(rough_lo, +1)
@@ -736,20 +727,23 @@ def _fit_fov_cone_alpha(live_blur_u8, pred_blur_u8, terrain_mask, fov_cone):
     w_edge = np.clip(np.minimum(d_lo, d_hi) / 3.0 + 0.5, 0.0, 1.0).astype(np.float32)
     alpha_2d = np.clip(alpha_r[_MINIMAP_R_INT] * w_edge, 0.0, FOV_CONE_MODEL_MAX_ALPHA)
 
-    lc = live_blur_u8[cone_m].astype(np.float32)
-    pc = pred_blur_u8[cone_m].astype(np.float32)
+    core = cone_m.ravel()[indices]
     ac = alpha_2d[cone_m, None]
-    post_med = float(np.median(np.abs(lc - (pc * (1.0 - ac) + 255.0 * ac)).max(axis=1)))
+    residual = l_f[core] - (p_f[core] * (1.0 - ac) + 255.0 * ac)
+    post_med = float(np.median(_max3_1d(np.abs(residual))))
     if post_med > FOV_CONE_MODEL_MAX_MED_ERR:
         return None
     return alpha_2d
 
 
 def _blend_white_alpha(image_u8, alpha_2d):
-    a = alpha_2d[:, :, None]
-    return np.clip(
-        np.rint(image_u8.astype(np.float32) * (1.0 - a) + 255.0 * a), 0.0, 255.0
-    ).astype(np.uint8)
+    # Compute only inside the fitted cone's bounds.
+    x, y, w, h = cv2.boundingRect((alpha_2d > 0).view(np.uint8))
+    out = image_u8.copy()
+    roi = out[y:y+h, x:x+w]
+    a = alpha_2d[y:y+h, x:x+w, None]
+    roi[:] = np.rint(roi * (1.0 - a) + 255.0 * a)
+    return out
 
 
 def _photometric_lut(scales, offsets):
@@ -785,6 +779,8 @@ def _refine_scale_for_frame(live_raw, fix, map_data, *, clean=None, fog=None):
         return model[2] if model is not None else None
 
     base_mae = eval_scale(fix.scale)
+    if base_mae is not None and base_mae < 0.30:
+        return fix.scale  # No nonnegative MAE can meet the improvement threshold.
     best_scale = fix.scale
     best_mae = base_mae if base_mae is not None else math.inf
 
@@ -1124,6 +1120,10 @@ def _detect_challenge_green_check(prepared: PreparedMinimapFrame, cx, cy, best_s
     gx = float(fdx[0, c_xs].mean())
     gy = float(fdy[c_ys, 0].mean())
     if not (gx >= 1.6 and gy >= 1.6 and gx + gy >= 4.8 and math.hypot(gx, gy) <= 16.5):
+        return "none"
+    # A nearby checked tent can leave its badge directly below or beside
+    # another icon. Require the badge to lie along this icon's diagonal.
+    if abs(gx - gy) > 6.0:
         return "none"
 
     # 四象限不对称性：前景鲜绿必须显著集中在右下角，排除整图标偏绿或环境绿光特效；

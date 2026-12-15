@@ -245,6 +245,7 @@ RELOCK_MAX_RADIUS = 700
 RELOCK_MULTI_SCALE_RADIUS = 300
 MAX_SPEED = 70  # z7 像素/秒
 SEARCH_INTERVAL = 1.0
+RECOVERY_SEARCH_COOLDOWN = 4.0
 TEMPORAL_SCORE = .58
 TEMPORAL_MARGIN = .02
 TEMPORAL_SAMPLES = 3
@@ -308,6 +309,7 @@ class Tracker:
         self.prepared_frame = self.prepared_clean = self.prepared_fog = self.prepared_norm = None
         # Provisional fixes keep global search active until it confirms a fix.
         self.provisional = False
+        self.next_recovery = -math.inf
         self.visible = None
         self.fogged = False
         self.last_search_s = self.candidate_search_s = 0
@@ -326,6 +328,8 @@ class Tracker:
         if self.provisional:
             self.last_fix, self.last_fix_time = self.confirmed_fix, self.confirmed_fix_time
         self.provisional = False
+        self.recovery_hits = None
+        self.retry_deadline = None
         self.anchor = self.local_candidate = None
         self.relock_scale_index = 0
         self.next_local = self.next_continuity = self.next_weak_check = -math.inf
@@ -374,6 +378,7 @@ class Tracker:
 
     def finish_search(self, vote, captured, region, *, completed=None):
         now = captured if completed is None else completed
+        deadline, self.retry_deadline = self.retry_deadline, None
         verifying = (self.candidate is not None
                      and captured - self.candidate[1] <= self.pair_age)
         # The automatic last-region probe cannot establish a global top-1.
@@ -385,6 +390,9 @@ class Tracker:
         if (not self.anchor or self.provisional) and (not self.candidate or verifying):
             if self.region is None and region is not None:
                 self.try_last_region = False
+            elif deadline is not None:
+                # An extra probe must not push back the regular search on a miss.
+                self.next_global = deadline
             else:
                 self.global_interval = min(4, 2 * self.global_interval)
                 self.next_global = now + self.global_interval
@@ -434,6 +442,7 @@ class Tracker:
             self.search_outcome = "accepted" if strong(fix) else "paired" if consistent else "temporal"
             self.temporal = None
             self.provisional = not (strong(fix) or consistent)
+            self.recovery_hits = None
             self.local_candidate = None
             self.lock(fix, captured)
             return fix
@@ -441,9 +450,31 @@ class Tracker:
         self.candidate_search_s = self.last_search_s
         return None
 
+    def search_scales(self):
+        # Preserve a wide-search peak through verification, or the last
+        # confirmed scale while recovering from weak local tracking.
+        evidence = self.candidate or self.temporal
+        hint = evidence[0] if evidence else None
+        if not hint and self.recovery_hits is not None:
+            hint = self.confirmed_fix
+        if hint and hint.scale not in SCALES:
+            return (*SCALES, hint.scale)
+        return SCALES
+
     def search_due(self, now):
         if now >= self.next_global:
             self.next_global = now + SEARCH_INTERVAL
+            return True
+        if (self.provisional and self.recovery_hits == 2 and now >= self.next_recovery
+                and self.next_global - now >= SEARCH_INTERVAL):
+            # Keep temporal samples spaced even if a competing candidate
+            # has put ordinary verification into multi-second backoff.
+            evidence = self.candidate or self.temporal
+            if evidence and now - evidence[1] < SEARCH_INTERVAL:
+                return False
+            self.retry_deadline = self.next_global
+            self.recovery_hits = 3  # One extra probe until the next weak sample.
+            self.next_recovery = now + RECOVERY_SEARCH_COOLDOWN
             return True
         return False
 
@@ -548,8 +579,12 @@ class Tracker:
                 hit = self.matcher.local(frame, previous, radius, **prepared)
                 if (hit and hit.score >= TRACK_SCORE
                         and math.hypot(hit.x-previous.x, hit.y-previous.y) <= radius):
+                    if self.recovery_hits is not None and self.recovery_hits < 2:
+                        self.recovery_hits = min(2, self.recovery_hits + 1) if dt <= RELOCK_INTERVAL else 1
                     self.lock(hit, now)
                     return hit, "已定位", "tracking"
+                if self.recovery_hits is not None:
+                    self.recovery_hits = 0
                 # Look for competitors beyond the motion gate before accepting
                 # a weak peak inside it.
                 if now >= self.next_weak_check:
@@ -563,6 +598,8 @@ class Tracker:
                     weak = hit
                 if (self.weak_verified and weak and weak.score >= WEAK_TRACK_SCORE
                         and math.hypot(weak.x-previous.x, weak.y-previous.y) <= radius):
+                    if not self.provisional:
+                        self.recovery_hits = 0
                     self.provisional = True
                     self.lock(weak, now)
                     return weak, "已定位", "tracking"

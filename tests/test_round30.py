@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 import app
-from ai.scratch.video_sim import HintState
+from bsm.ui import MapWindow
 from bsm import locator
 from bsm.locator import (CENTER, FOG_LIMIT, FOG_STATE, FRAME_SIZE, RADIUS, SCALES,
                          TRACK_SCORE, Fix, Matcher, Tracker, base_mask, fog_fraction)
@@ -193,8 +193,12 @@ class FogAndTemporalTests(unittest.TestCase):
         for center in (CENTER, (100, 90), (220, 175), (180, 240)):
             cv2.circle(frame, center, 6, (40, 205, 240), -1)
         tracker = Tracker(Mock())
-        worker = SimpleNamespace(diagnostic_snapshot=(frame, True, True, {"circle": True}))
-        hints = HintState(worker, "auto")
+        hints = MapWindow.__new__(MapWindow)
+        hints.worker = SimpleNamespace(diagnostic_snapshot=(frame, True, True, {"circle": True}))
+        hints.choice = "auto"
+        hints.searching_since = hints.last_searching_frame = None
+        hints.diagnostic_buttons, hints.status_label = Mock(), Mock()
+        hints.diagnostic_buttons.winfo_manager.return_value = ""
         hints.search_hint(None, "搜索中", 0)
         self.assertIn("诊断", hints.search_hint(None, "搜索中", 15))
         self.assertGreaterEqual(fog_fraction(frame), FOG_LIMIT)
@@ -204,7 +208,9 @@ class FogAndTemporalTests(unittest.TestCase):
             self.assertEqual(state, FOG_STATE)
             self.assertEqual(hints.search_hint(fix, state, now),
                              "小地图未开图区域，探索后方可定位")
-            self.assertFalse(hints.diagnostic_buttons.winfo_manager())
+            self.assertIsNone(hints.searching_since)
+        hints.diagnostic_buttons.pack.assert_called_once()
+        hints.diagnostic_buttons.pack_forget.assert_called()
         self.assertFalse(tracker.matcher.mock_calls)
 
     def test_temporal_top_one_requires_three_verified_searches(self):
@@ -278,6 +284,50 @@ class FogAndTemporalTests(unittest.TestCase):
 
 
 class ProvisionalTests(unittest.TestCase):
+    @patch.object(locator, "minimap_visible", return_value=True)
+    def test_weak_downgrade_can_retry_without_extending_backoff_or_confirming_locally(self, _):
+        matcher = Mock()
+        tracker = Tracker(matcher)
+        confirmed = Fix(REGION, *START, 1.68, .92, .2)
+        weak = Fix(REGION, *START, 1.68, .44, .10)
+        normal = Fix(REGION, *START, 1.68, .55, None)
+        tracker.offer_global(confirmed, 0)
+        matcher.local.side_effect = [weak, normal, None, normal, normal]
+        matcher.continuity.side_effect = [weak, None]
+        frame = object()
+        tracker.step(frame, .2)
+        self.assertTrue(tracker.search_due(.2))
+        tracker.finish_search(None, .2, None, completed=.4)
+        for now in (.4, .6, .8):
+            tracker.step(frame, now)
+            self.assertFalse(tracker.search_due(now))
+        tracker.step(frame, 1.)
+        self.assertTrue(tracker.search_due(1.))
+        self.assertTrue(tracker.provisional)
+        self.assertIs(tracker.confirmed_fix, confirmed)
+        self.assertEqual(tracker.search_scales(), (*SCALES, 1.68))
+        tracker.finish_search(None, 1., None, completed=1.2)
+        self.assertAlmostEqual(tracker.next_global, 2.4)
+        matcher.local.side_effect = None
+        matcher.local.return_value = normal
+        for now in (1.4, 1.6, 2.2):
+            tracker.step(frame, now)
+            self.assertFalse(tracker.search_due(now))
+        self.assertTrue(tracker.search_due(2.4))
+        self.assertIs(tracker.verify_search(confirmed, frame, 2.6, 2.4, None), normal)
+        self.assertFalse(tracker.provisional)
+
+    def test_cooling_wide_search_keeps_evidence_scale_and_temporal_spacing(self):
+        tracker = Tracker(Mock())
+        vote = Fix(REGION, *START, 1.62, .59, .03)
+        tracker.finish_search(vote, 1, None, completed=1.2)
+        self.assertEqual(tracker.search_scales(), (*SCALES, 1.62))
+        self.assertFalse(tracker.search_due(1.8))
+        tracker.finish_search(Fix(REGION, *START, 1.86, .55, .08), 2, None, completed=2.2)
+        self.assertEqual(tracker.search_scales(), (*SCALES, 1.86))
+        tracker.lose(preserve_global=False)
+        self.assertIs(tracker.search_scales(), SCALES)
+
     @patch.object(locator, "minimap_visible", return_value=True)
     def test_drop_preserves_global_evidence_and_strong_reacquire_confirms(self, _):
         matcher = Mock()

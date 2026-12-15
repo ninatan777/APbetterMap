@@ -116,6 +116,20 @@ def _synthesize_live_frame(map_data, fix, *, gain=(1.0, 1.0, 1.0), bias=(0.0, 0.
 
 
 class MinimapGeometryAndVisionTests(unittest.TestCase):
+    def test_subthreshold_match_keeps_absence_veto_without_reference_match(self):
+        templates = md.GameIconTemplates()
+        pixels = np.zeros((45, 45, 3), np.uint8)
+        template = pixels[:12, :12]
+        mask = np.ones((12, 12), np.uint8)
+        scores = np.array([[.54, np.inf, np.nan]], np.float32)
+        with (patch.object(templates, "templates_for", return_value=((template, mask),)),
+              patch.object(cv2, "matchTemplate", return_value=scores) as match):
+            hit, score, center = templates.match_with_center("宝箱", pixels, pixels, 22, 22)
+        self.assertFalse(hit)
+        self.assertIsNone(center)
+        self.assertAlmostEqual(score, .54)
+        match.assert_called_once()
+
     def test_projection_matches_locator_matcher_across_scales(self):
         fmap = _make_textured_map(seed=11, ox=140, oy=96)
         matcher = Matcher({"xysg": fmap})
@@ -289,6 +303,21 @@ class MinimapGeometryAndVisionTests(unittest.TestCase):
 
 
 class ChallengeGreenCheckmarkTests(unittest.TestCase):
+    def test_mint_badge_below_an_unfinished_challenge_is_not_its_check(self):
+        fmap = _make_lush_grass_map()
+        fix = Fix("fls", 720, 720, 1.7, .83, .2)
+        point = Point("unfinished", "未完成挑战", "探索挑战", 720 + 58 * fix.scale, 720)
+        x, y = map(round, md.project_to_minimap(point.x, point.y, fix))
+        frame = _synthesize_live_frame(fmap, fix)
+        _draw_challenge_icon(frame, x, y)
+        cv2.circle(frame, (x + 6, y + 14), 5, (48, 56, 52), -1, cv2.LINE_AA)
+        tick = np.array([(x + 3, y + 14), (x + 6, y + 16), (x + 9, y + 12)], np.int32)
+        cv2.polylines(frame, [tick], False, (176, 232, 122), 2, cv2.LINE_AA)
+        templates = Mock()
+        templates.match_with_center.return_value = True, .81, (x, y)
+        prepared = md.prepare_minimap_frame(frame, fix, fmap)
+        self.assertEqual(md.inspect_point_on_prepared(point, fix, prepared, templates).status, "present")
+
     def test_challenge_stroke_and_badge_checkmarks_trigger_on_textured_and_lush_grass_maps(self):
         maps_to_test = (
             ("textured", _make_textured_map(seed=301)),
@@ -894,6 +923,22 @@ class WorkerAndUIIntegrationTests(unittest.TestCase):
 
 
 class RealWorldMinimapRobustnessTests(unittest.TestCase):
+    def test_checked_neighbor_cannot_prove_an_overlapping_puzzle_is_done(self):
+        fmap = _make_lush_grass_map()
+        fix = Fix("fls", 720, 720, 1.74, .85, .2)
+        puzzle = Point("puzzle", "花苞", "奇波解谜", 720 + 58 * fix.scale, 720)
+        u, v = map(round, md.project_to_minimap(puzzle.x, puzzle.y, fix))
+        for dx, dy in ((4, 0), (-5, 0), (0, 5), (3, -3)):
+            for unfinished in (False, True):
+                with self.subTest(offset=(dx, dy), unfinished=unfinished):
+                    frame = _synthesize_live_frame(fmap, fix)
+                    if unfinished:
+                        cv2.circle(frame, (u, v), 6, (180, 235, 244), -1, cv2.LINE_AA)
+                    _draw_challenge_icon(frame, u + dx, v + dy, check_kind="stroke")
+                    prepared = md.prepare_minimap_frame(frame, fix, fmap)
+                    self.assertIsNotNone(prepared)
+                    self.assertNotEqual(md.inspect_point_on_prepared(puzzle, fix, prepared).status, "absent")
+
     @staticmethod
     def _apply_fov_cone_and_rim(frame, start_deg, end_deg, *, cone_alpha=0.26, rim_alpha=0.55):
         out = frame.astype(np.float32)

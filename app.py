@@ -630,12 +630,11 @@ class LiveWorker:
                 scope = tracker.search_region
                 wide = ((tracker.provisional or start - capture.last_good >= 10)
                         and start >= next_wide and not (tracker.candidate or tracker.temporal))
-                scales = SCALES
                 if wide:
                     next_wide = start + 9
                     scales = WIDE_SCALES
-                elif tracker.candidate and tracker.candidate[0].scale not in SCALES:
-                    scales = (*SCALES, tracker.candidate[0].scale)
+                else:
+                    scales = tracker.search_scales()
                 future = executor.submit(timed_search, matcher, frame, scope, scales,
                                          tracker.prepared_clean)
                 pending = future, epoch, start, scope
@@ -1024,7 +1023,7 @@ def replay(folder, matcher, region=None):
         global_ms = None
         if (not fix or tracker.provisional) and tracker.matchable and tracker.search_due(now):
             scope = tracker.search_region
-            vote, global_ms = timed_search(matcher, frame, scope, clean=tracker.prepared_clean)
+            vote, global_ms = timed_search(matcher, frame, scope, tracker.search_scales(), tracker.prepared_clean)
             verified = tracker.verify_search(vote, frame, now, now, scope)
             if verified:
                 fix = verified
