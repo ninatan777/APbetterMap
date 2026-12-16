@@ -993,6 +993,63 @@ class RealWorldMinimapRobustnessTests(unittest.TestCase):
         self.assertIsNotNone(prepared)
         self.assertNotEqual(md.inspect_point_on_prepared(point, fix, prepared).status, "absent")
 
+    def test_pool_edge_with_only_an_envelope_spike_is_clean(self):
+        fix = Fix("fls", 640, 640, 2.0, .85)
+        point = Point("pool", "池边", "奇波解谜", 520, 640)
+        u, v = map(round, md.project_to_minimap(point.x, point.y, fix))
+        fmap = _make_flat_map((118, 148, 79))
+        fmap.display[2][296:345, 263:285] = (181, 174, 90)
+        frame = _synthesize_live_frame(fmap, fix)
+        # 浅蓝水池偏青，岸上有微弱纹理。包络突起约 8.1，原始色差突起约 7.4。
+        frame[v - 24:v + 25, u + 3:u + 25] = (185, 174, 72)
+        stripes = ((np.arange(49) + 1) // 2 % 2 * 2 - 1) * 3
+        frame[v - 24:v + 25, u - 24:u + 3] = np.array([118, 148, 79]) + stripes[:, None, None]
+        prepared = md.prepare_minimap_frame(frame, fix, fmap)
+        self.assertEqual(md.inspect_point_on_prepared(point, fix, prepared).status, "absent")
+
+    def test_light_terrain_keeps_faint_offset_outlines(self):
+        fix = Fix("fls", 640, 640, 2.0, .85)
+        point = Point("chest", "宝箱", "宝箱", 520, 640)
+        u, v = map(round, md.project_to_minimap(point.x, point.y, fix))
+        for color in ((183, 191, 164), (180, 174, 90)):
+            fmap = _make_flat_map(color)
+            frame = _synthesize_live_frame(fmap, fix)
+            prepared = md.prepare_minimap_frame(frame, fix, fmap)
+            self.assertEqual(md.inspect_point_on_prepared(point, fix, prepared).status, "absent")
+            for dx, dy in ((0, 0), (-7, -5), (0, 9)):
+                with self.subTest(color=color, offset=(dx, dy)):
+                    # 偏心、淡色的单像素宝箱外框，平滑后几乎没有残差。
+                    live = frame.copy()
+                    x, y = u + dx, v + dy
+                    cv2.rectangle(live, (x - 5, y - 4), (x + 5, y + 4), tuple(c - 10 for c in color), 1)
+                    cv2.line(live, (x - 4, y - 3), (x + 4, y - 3), tuple(c + 10 for c in color), 1)
+                    prepared = md.prepare_minimap_frame(live, fix, fmap)
+                    self.assertIsNotNone(prepared)
+                    self.assertNotEqual(md.inspect_point_on_prepared(point, fix, prepared).status, "absent")
+
+    def test_sharper_existing_lines_on_tinted_ground_are_not_icon_strokes(self):
+        fmap = _make_flat_map((130, 175, 132))
+        fix = Fix("fls", 640, 640, 2.0, .85)
+        point = Point("edge", "浅色地形", "奇波解谜", 520, 640)
+        u, v = map(round, md.project_to_minimap(point.x, point.y, fix))
+        # 实机与底图有相同的边线，实机偏蓝且线条对比度更高。
+        for x in range(240, 282, 7):
+            cv2.line(fmap.display[2], (x, 296), (x, 344), (122, 167, 124), 1)
+        frame = _synthesize_live_frame(fmap, fix)
+        frame[v - 24:v + 25, u - 24:u + 25] = (140, 175, 122)
+        for x in range(u - 20, u + 22, 7):
+            cv2.line(frame, (x, v - 24), (x, v + 24), (124, 159, 106), 1)
+        prepared = md.prepare_minimap_frame(frame, fix, fmap)
+        self.assertEqual(md.inspect_point_on_prepared(point, fix, prepared).status, "absent")
+
+        # 新增的小图标有相邻明暗笔画，不能因为底图本身有线条而放行。
+        for x in range(u + 3, u + 9, 2):
+            cv2.line(frame, (x, v - 3), (x, v + 3), (151, 186, 133), 1)
+            cv2.line(frame, (x + 1, v - 3), (x + 1, v + 3), (129, 164, 111), 1)
+        prepared = md.prepare_minimap_frame(frame, fix, fmap)
+        self.assertIsNotNone(prepared)
+        self.assertNotEqual(md.inspect_point_on_prepared(point, fix, prepared).status, "absent")
+
     def test_terrain_edge_preserves_thin_strokes_lost_in_smoothing(self):
         fmap, fix, point, frame, u, v = self._terrain_edge(rock=True)
         for x in range(u - 9, u - 2, 2):

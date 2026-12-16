@@ -1162,24 +1162,52 @@ def _detect_challenge_green_check(prepared: PreparedMinimapFrame, cx, cy, best_s
     return "checked"
 
 
-def _has_fine_strokes(live, pred, *, corrected):
-    """比较未模糊帧的亮度细节，保护弱对比度、偏心或只有部分笔画可见的图标。"""
-    def detail(patch):
-        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
-        return np.abs(gray - cv2.GaussianBlur(gray, (3, 3), 0.8))
-
+def _has_fine_strokes(live, pred, *, light, pale, strong_bias, high_residual):
+    """实机地形边缘常比底图更锐利。检查底图平坦区的新细节和已有边线旁的明暗笔画。"""
     disc = _disc_mask(len(pred) // 2, SAFE_CHECK_RADIUS - 1)
-    ref = detail(pred)
-    dense = ref[disc].mean() > 2.0
-    # 纹理密集时用更宽的底图邻域容纳亚像素错位，只在平滑区单独检查少量新笔画。
-    envelope = cv2.dilate(ref, _KERNEL_5 if dense else _KERNEL_3)
-    extra = (detail(live) - envelope >= 3.0) & disc
-    if dense and np.count_nonzero(extra & (envelope <= 3.0)) >= 2:
+    live_gray = cv2.cvtColor(live, cv2.COLOR_BGR2GRAY)
+    pred_gray = cv2.cvtColor(pred, cv2.COLOR_BGR2GRAY)
+    ref = np.abs(pred_gray - cv2.GaussianBlur(pred_gray, (3, 3), 0.8))
+    detail = np.abs(live_gray - cv2.GaussianBlur(live_gray, (3, 3), 0.8))
+    extra = (detail - cv2.dilate(ref, _KERNEL_3) >= 3.0) & disc
+    isolated = extra & (cv2.dilate(ref, _KERNEL_5) <= 3.0)
+
+    # 同时要求三个通道出现相邻的亮芯和暗描边，容纳底图约两像素的错位。
+    stroke = live - cv2.medianBlur(live, 3)
+    base = pred - cv2.medianBlur(pred, 3)
+    bright = _max3(cv2.dilate(base, _KERNEL_5) - stroke) <= -3.0
+    dark = _max3(stroke - cv2.erode(base, _KERNEL_5)) <= -3.0
+    nearby_dark = cv2.dilate(dark.astype(np.uint8), _KERNEL_5) > 0
+    stroke_count = np.count_nonzero(isolated) + np.count_nonzero(bright & nearby_dark & disc)
+    if stroke_count >= (2 if pale else 7):
         return True
-    return (corrected or not dense) and np.count_nonzero(extra) > 8
+
+    # 偏色会掩盖小图标。保留未补偿的暗边和褪色证据，但不把整条锐化的岸线当成笔画。
+    if not (light or strong_bias or high_residual):
+        return False
+    full = _disc_mask(len(pred) // 2, SAFE_CHECK_RADIUS)
+    dim = cv2.erode(pred_gray, _KERNEL_3) - live_gray
+    shadow = (dim >= 8.0) & full
+    dark_count = np.count_nonzero((dim >= 14.0) & full)
+    if light and dark_count >= 6:
+        return True
+    if strong_bias and dark_count >= 2:
+        clustered = cv2.boxFilter(shadow.astype(np.uint8), -1, (5, 5), normalize=False)
+        if clustered[full].max() >= 7:
+            return True
+
+    # 通道极差不依赖亮度，能捕捉淡色图标降低底色饱和度的区域。
+    ref_chroma = _max3(pred) + _max3(-pred)
+    live_chroma = _max3(live) + _max3(-live)
+    faded = cv2.erode(ref_chroma, _KERNEL_3) - live_chroma >= 12.0
+    faded_count = np.count_nonzero(faded & full)
+    if faded_count >= 24 and (high_residual or (strong_bias and np.count_nonzero(shadow) >= 12)):
+        return True
+    return (light and np.count_nonzero(extra) >= 8 and faded_count >= 8
+            and (faded_count >= 24 or np.count_nonzero(shadow) >= 6))
 
 
-def _material_bias(pred_pad, peak, ring_pred, ring_live, local_bias):
+def _material_bias(pred_pad, peak, ring_pred, ring_live, local_bias, tolerance):
     """用峰值窗口的参考色查找外环同材质样本。中心实机像素不参与估计，也不逐像素择优。"""
     y, x = np.unravel_index(peak.argmax(), peak.shape)
     window = np.zeros_like(_SEARCH_DISC)
@@ -1187,7 +1215,7 @@ def _material_bias(pred_pad, peak, ring_pred, ring_live, local_bias):
     margin = SAFE_CHECK_RADIUS + 1 - SEARCH_RADIUS
     center = pred_pad[margin:-margin, margin:-margin]
     color = np.median(center[window & _SEARCH_DISC], axis=0)
-    same = _max3_1d(np.abs(ring_pred - color)) <= 12.0
+    same = _max3_1d(np.abs(ring_pred - color)) <= tolerance
     if np.count_nonzero(same) < 12 or np.count_nonzero(same) > len(same) // 2:
         return None
     offsets = ring_live[same] - ring_pred[same]
@@ -1197,7 +1225,7 @@ def _material_bias(pred_pad, peak, ring_pred, ring_live, local_bias):
             or np.count_nonzero(_max3_1d(np.abs(offsets - bias)) <= 7.0) < .75 * len(offsets)):
         return None
     result = np.full_like(pred_pad, local_bias)
-    result[_max3(np.abs(pred_pad - color)) <= 12.0] = bias
+    result[_max3(np.abs(pred_pad - color)) <= tolerance] = bias
     return result
 
 
@@ -1306,12 +1334,22 @@ def inspect_point_on_prepared(point, fix, prepared: PreparedMinimapFrame, icon_t
     env_diff, raw_diff = _color_residuals(live_ext, best_pred_pad + local_bias)
     peaks = _masked_box7_means(env_diff)
     terrain_bias = None
-    # 两种残差都突起才重算。强偏色还可能掩盖小图标，需复核被抵消的那一侧。
+    # 平滑色偏分支也会因单独的包络尖峰被否决。强偏色还可能抵消小图标。
     peak_raw7 = _masked_box7_peak(raw_diff)
-    if (has_ring and peaks.max() - env_diff[search_disc].mean() >= 4.2
-            and (peak_raw7 - raw_diff[search_disc].mean() >= 7.5 or np.max(np.abs(local_bias)) >= 12.0)):
-        terrain_bias = _material_bias(best_pred_pad, peaks, ring_pred[ring_valid].astype(np.float32),
-                                      ring_live[ring_valid].astype(np.float32), local_bias)
+    original_peak = float(peaks.max())
+    env_rise = original_peak - float(env_diff[search_disc].mean())
+    original_raw = peak_raw7
+    original_mean = float(raw_diff[search_disc].mean())
+    raw_rise = original_raw - original_mean
+    if (has_ring and env_rise >= 4.2
+            and (env_rise > 8.0 or raw_rise >= 7.5 or np.max(np.abs(local_bias)) >= 12.0)):
+        ref_samples = ring_pred[ring_valid].astype(np.float32)
+        live_samples = ring_live[ring_valid].astype(np.float32)
+        # 外环颜色混杂时只缩小参考色范围，同样要求足量且一致的外环样本。
+        for tolerance in (12.0, 7.0):
+            terrain_bias = _material_bias(best_pred_pad, peaks, ref_samples, live_samples, local_bias, tolerance)
+            if terrain_bias is not None:
+                break
         if terrain_bias is not None:
             env_diff, raw_diff = _color_residuals(live_ext, best_pred_pad + terrain_bias)
             peaks = _masked_box7_means(env_diff)
@@ -1395,16 +1433,28 @@ def inspect_point_on_prepared(point, fix, prepared: PreparedMinimapFrame, icon_t
     )
     clean = clean_std or clean_smooth_hue
     if terrain_bias is not None:
-        # 分材质补偿只允许严格空地判定，禁止借用平滑偏色的宽松分支。
-        clean = (clean_std and not glyph_pixels and tpl_score < 0.52 and not sig_count
-                 and peak_env <= 6.5 and mean_raw <= 7.0 and grad_peak <= 8.0 and grad_high_count <= 2)
+        # 仅当原始色差未形成尖峰且分材质后也满足常规空地标准时，保留原有判空。
+        consistent = (env_rise <= 8.0 and raw_rise < 7.5 and original_peak <= 15.0
+                      and original_raw <= 21.0 and original_mean <= 16.5 and grad_peak <= 5.5)
+        # 狭窄材质边缘即使亚像素错位也会推高直接色差，要求包络内几乎完全匹配。
+        narrow_edge = tolerance == 7.0 and peak_env <= 4.0
+        strict = (not glyph_pixels and peak_env <= 6.5 and (mean_raw <= 7.0 or narrow_edge)
+                  and grad_peak <= 8.0 and grad_high_count <= 3)
+        clean = clean_std and tpl_score < 0.52 and not sig_count and (strict or consistent)
     if clean and has_ring:
-        # 大图标可能污染外环，使材质拟合失败。外环存在明显的异向通道偏色时同样检查细节。
         chromatic = (_max3_1d(diff_ring) >= 6.0) & (_max3_1d(-diff_ring) >= 6.0)
-        if terrain_bias is not None or np.count_nonzero(chromatic) >= 12:
+        # 以底图区分浅白和偏蓝地形，避免把已建模的灰色视角扇形边界当作浅蓝水面。
+        blue, green, red, _ = cv2.mean(pred_raw_pad[margin:-margin, margin:-margin])
+        pale = min(blue, green, red) >= 150.0
+        light = pale or (min(blue, green) >= 130.0 and blue - red >= 12.0)
+        chromatic_count = np.count_nonzero(chromatic)
+        if terrain_bias is not None or chromatic_count >= 12 or light:
             live_raw_pad = prepared.live_raw[iv - pad:iv + pad + 1, iu - pad:iu + pad + 1].astype(np.float32)
-            clean = glyph_pixels <= 1 and not _has_fine_strokes(
-                live_raw_pad, pred_raw_pad, corrected=terrain_bias is not None
+            strong_bias = terrain_bias is not None or chromatic_count >= len(diff_ring) / 4
+            high_residual = mean_raw > 10.5
+            clean = (not high_residual or glyph_pixels <= 1) and not _has_fine_strokes(
+                live_raw_pad, pred_raw_pad, light=light, pale=pale,
+                strong_bias=strong_bias, high_residual=high_residual,
             )
     if clean and not tpl_hit and glyph_pixels <= 3 and tpl_score < TEMPLATE_ABSENT_CEIL:
         return Observation("absent", "clean_terrain", u=u, v=v, peak_env=peak_env,
