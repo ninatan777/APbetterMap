@@ -153,11 +153,15 @@ _BOX7_INV_COUNT = np.where(
 ).astype(np.float32)
 
 
-def _masked_box7_peak(arr_center):
+def _masked_box7_means(arr_center):
     """仅在 SEARCH_RADIUS 圆盘内做 7x7 掩码滑窗均值，彻底杜绝 r>=10 邻近图标向内泄漏。"""
     masked = np.where(_SEARCH_DISC, arr_center, 0.0).astype(np.float32)
     sums = cv2.boxFilter(masked, -1, (7, 7), normalize=False, borderType=cv2.BORDER_CONSTANT)
-    return float((sums * _BOX7_INV_COUNT)[_SEARCH_DISC].max())
+    return sums * _BOX7_INV_COUNT
+
+
+def _masked_box7_peak(arr_center):
+    return float(_masked_box7_means(arr_center).max())
 
 
 @lru_cache(maxsize=4)
@@ -1158,6 +1162,53 @@ def _detect_challenge_green_check(prepared: PreparedMinimapFrame, cx, cy, best_s
     return "checked"
 
 
+def _has_fine_strokes(live, pred, *, corrected):
+    """比较未模糊帧的亮度细节，保护弱对比度、偏心或只有部分笔画可见的图标。"""
+    def detail(patch):
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        return np.abs(gray - cv2.GaussianBlur(gray, (3, 3), 0.8))
+
+    disc = _disc_mask(len(pred) // 2, SAFE_CHECK_RADIUS - 1)
+    ref = detail(pred)
+    dense = ref[disc].mean() > 2.0
+    # 纹理密集时用更宽的底图邻域容纳亚像素错位，只在平滑区单独检查少量新笔画。
+    envelope = cv2.dilate(ref, _KERNEL_5 if dense else _KERNEL_3)
+    extra = (detail(live) - envelope >= 3.0) & disc
+    if dense and np.count_nonzero(extra & (envelope <= 3.0)) >= 2:
+        return True
+    return (corrected or not dense) and np.count_nonzero(extra) > 8
+
+
+def _material_bias(pred_pad, peak, ring_pred, ring_live, local_bias):
+    """用峰值窗口的参考色查找外环同材质样本。中心实机像素不参与估计，也不逐像素择优。"""
+    y, x = np.unravel_index(peak.argmax(), peak.shape)
+    window = np.zeros_like(_SEARCH_DISC)
+    window[max(0, y - BOX_HALF):y + BOX_HALF + 1, max(0, x - BOX_HALF):x + BOX_HALF + 1] = True
+    margin = SAFE_CHECK_RADIUS + 1 - SEARCH_RADIUS
+    center = pred_pad[margin:-margin, margin:-margin]
+    color = np.median(center[window & _SEARCH_DISC], axis=0)
+    same = _max3_1d(np.abs(ring_pred - color)) <= 12.0
+    if np.count_nonzero(same) < 12 or np.count_nonzero(same) > len(same) // 2:
+        return None
+    offsets = ring_live[same] - ring_pred[same]
+    bias = np.clip(np.median(offsets, axis=0), -LOCAL_BIAS_MAX, LOCAL_BIAS_MAX)
+    if (np.max(np.abs(bias - local_bias)) < 12.0
+            or min(np.max(np.abs(bias)), np.max(np.abs(local_bias))) > 7.0
+            or np.count_nonzero(_max3_1d(np.abs(offsets - bias)) <= 7.0) < .75 * len(offsets)):
+        return None
+    result = np.full_like(pred_pad, local_bias)
+    result[_max3(np.abs(pred_pad - color)) <= 12.0] = bias
+    return result
+
+
+def _color_residuals(live_ext, color_pad):
+    pred_min = cv2.erode(color_pad, _KERNEL_3)[1:-1, 1:-1]
+    pred_max = cv2.dilate(color_pad, _KERNEL_3)[1:-1, 1:-1]
+    env = _max3(np.maximum(0.0, np.maximum(live_ext - pred_max, pred_min - live_ext)))
+    raw = _max3(np.abs(live_ext - color_pad[1:-1, 1:-1]))
+    return env[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF], raw[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF]
+
+
 def inspect_point_on_prepared(point, fix, prepared: PreparedMinimapFrame, icon_templates=None,
                               *, parent_xy=None):
     """在已校准的小地图帧上检查单个点位：返回 Observation(present / absent / inconclusive)。"""
@@ -1223,7 +1274,7 @@ def inspect_point_on_prepared(point, fix, prepared: PreparedMinimapFrame, icon_t
     pred_ext = best_pred_pad[1:-1, 1:-1]
 
     # 2b. 外环局域缓慢偏色补偿：利用点位外侧背景环带 [SEARCH_RADIUS+1, BIAS_OUTER_RADIUS] 的中值估计
-    # 半透明小地图透色与树冠等局域色调漂移（严格限幅 ±18 且完全位于紧凑图标主体外侧，绝不抵消真实图标）。
+    # 半透明小地图透色与树冠等局域色调漂移。水陆、草石交界处两侧的色偏可能不同。
     bdx, bdy = best_shift
     outer_r = BIAS_OUTER_RADIUS
     ring_valid = (
@@ -1239,36 +1290,36 @@ def inspect_point_on_prepared(point, fix, prepared: PreparedMinimapFrame, icon_t
             iv - outer_r:iv + outer_r + 1, iu - outer_r:iu + outer_r + 1
         ])
     ring_sub = ring_valid[::2, ::2]
-    if int(np.count_nonzero(ring_sub)) >= 20:
-        l_ring = prepared.live_smooth[
-            iv - outer_r:iv + outer_r + 1:2, iu - outer_r:iu + outer_r + 1:2
-        ][ring_sub].astype(np.float32)
-        p_ring = prepared.pred_smooth[
-            iv - outer_r + bdy:iv + outer_r + 1 + bdy:2,
-            iu - outer_r + bdx:iu + outer_r + 1 + bdx:2,
-        ][ring_sub].astype(np.float32)
-        diff_ring = l_ring - p_ring
+    has_ring = np.count_nonzero(ring_sub) >= 20
+    if has_ring:
+        ring_live = prepared.live_smooth[iv - outer_r:iv + outer_r + 1, iu - outer_r:iu + outer_r + 1]
+        ring_pred = prepared.pred_smooth[
+            iv - outer_r + bdy:iv + outer_r + 1 + bdy, iu - outer_r + bdx:iu + outer_r + 1 + bdx
+        ]
+        diff_ring = ring_live[::2, ::2][ring_sub].astype(np.float32) - ring_pred[::2, ::2][ring_sub]
         mid = len(diff_ring) // 2
         local_bias = np.clip(np.partition(diff_ring, mid, axis=0)[mid], -LOCAL_BIAS_MAX, LOCAL_BIAS_MAX)
     else:
         local_bias = np.zeros(3, dtype=np.float32)
 
-    live_ext_adj = live_ext - local_bias
-
-    # 3. 颜色/亮度残差（含 3x3 亚像素边缘包络残差与原始残差，严格在 SEARCH_RADIUS 圆盘内掩码滑窗避免邻近图标外溢）
-    pred_min_ext = cv2.erode(best_pred_pad, _KERNEL_3)[1:-1, 1:-1]
-    pred_max_ext = cv2.dilate(best_pred_pad, _KERNEL_3)[1:-1, 1:-1]
-    env_diff = _max3(
-        np.maximum(0.0, np.maximum(live_ext_adj - pred_max_ext, pred_min_ext - live_ext_adj))
-    )[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF].astype(np.float32, copy=False)
-    raw_diff = _max3(
-        np.abs(live_ext_adj - pred_ext)
-    )[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF].astype(np.float32, copy=False)
+    # 3. 外环中值补偿后仍有尖峰时，检查底图上同一种材质是否一直延伸到搜索区外。
+    env_diff, raw_diff = _color_residuals(live_ext, best_pred_pad + local_bias)
+    peaks = _masked_box7_means(env_diff)
+    terrain_bias = None
+    # 两种残差都突起才重算。强偏色还可能掩盖小图标，需复核被抵消的那一侧。
+    peak_raw7 = _masked_box7_peak(raw_diff)
+    if (has_ring and peaks.max() - env_diff[search_disc].mean() >= 4.2
+            and (peak_raw7 - raw_diff[search_disc].mean() >= 7.5 or np.max(np.abs(local_bias)) >= 12.0)):
+        terrain_bias = _material_bias(best_pred_pad, peaks, ring_pred[ring_valid].astype(np.float32),
+                                      ring_live[ring_valid].astype(np.float32), local_bias)
+        if terrain_bias is not None:
+            env_diff, raw_diff = _color_residuals(live_ext, best_pred_pad + terrain_bias)
+            peaks = _masked_box7_means(env_diff)
+            peak_raw7 = _masked_box7_peak(raw_diff)
     unadj_raw = _max3(np.abs(live_ext - pred_ext))[BOX_HALF:-BOX_HALF, BOX_HALF:-BOX_HALF]
     unadj_mean_raw = float(unadj_raw[search_disc].mean())
 
-    peak_env = _masked_box7_peak(env_diff)
-    peak_raw7 = _masked_box7_peak(raw_diff)
+    peak_env = float(peaks.max())
     mean_env = float(env_diff[search_disc].mean())
     mean_raw = float(raw_diff[search_disc].mean())
 
@@ -1342,10 +1393,20 @@ def inspect_point_on_prepared(point, fix, prepared: PreparedMinimapFrame, icon_t
         and grad_high_count <= 2
         and tpl_score < 0.52
     )
-    if (not tpl_hit
-            and glyph_pixels <= 3
-            and tpl_score < TEMPLATE_ABSENT_CEIL
-            and (clean_std or clean_smooth_hue)):
+    clean = clean_std or clean_smooth_hue
+    if terrain_bias is not None:
+        # 分材质补偿只允许严格空地判定，禁止借用平滑偏色的宽松分支。
+        clean = (clean_std and not glyph_pixels and tpl_score < 0.52 and not sig_count
+                 and peak_env <= 6.5 and mean_raw <= 7.0 and grad_peak <= 8.0 and grad_high_count <= 2)
+    if clean and has_ring:
+        # 大图标可能污染外环，使材质拟合失败。外环存在明显的异向通道偏色时同样检查细节。
+        chromatic = (_max3_1d(diff_ring) >= 6.0) & (_max3_1d(-diff_ring) >= 6.0)
+        if terrain_bias is not None or np.count_nonzero(chromatic) >= 12:
+            live_raw_pad = prepared.live_raw[iv - pad:iv + pad + 1, iu - pad:iu + pad + 1].astype(np.float32)
+            clean = glyph_pixels <= 1 and not _has_fine_strokes(
+                live_raw_pad, pred_raw_pad, corrected=terrain_bias is not None
+            )
+    if clean and not tpl_hit and glyph_pixels <= 3 and tpl_score < TEMPLATE_ABSENT_CEIL:
         return Observation("absent", "clean_terrain", u=u, v=v, peak_env=peak_env,
                            mean_raw=mean_raw, grad_peak=grad_peak, glyph_pixels=glyph_pixels,
                            template_score=tpl_score)

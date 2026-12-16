@@ -923,6 +923,84 @@ class WorkerAndUIIntegrationTests(unittest.TestCase):
 
 
 class RealWorldMinimapRobustnessTests(unittest.TestCase):
+    @staticmethod
+    def _terrain_edge(rock=False, offset=5):
+        # scale=2 时底图与小地图一一对应。次要地形同时穿过外环与搜索圆。
+        fix = Fix("fls", 640, 640, 2.0, .88)
+        point = Point("edge", "交界", "奇波解谜", 520, 640)
+        u, v = map(round, md.project_to_minimap(point.x, point.y, fix))
+        x, y = point.x // 2, point.y // 2
+        if rock:
+            fmap = _make_flat_map((76, 194, 146))
+            cv2.circle(fmap.display[2], (x - 5, y - 9), 7, (111, 189, 163), -1)
+            frame = _synthesize_live_frame(fmap, fix)
+            cv2.circle(frame, (u - 5, v - 9), 7, (133, 181, 165), -1)
+        else:
+            fmap = _make_flat_map((112, 183, 145))
+            fmap.display[2][y - 24:y + 25, x - offset:x + 25] = (196, 218, 143)
+            frame = _synthesize_live_frame(fmap, fix)
+            frame[v - 24:v + 25, u - offset:u + 25] = (208, 220, 127)
+        return fmap, fix, point, frame, u, v
+
+    def test_empty_terrain_edge_with_two_color_biases_is_clean(self):
+        for rock in (False, True):
+            with self.subTest(rock=rock):
+                fmap, fix, point, frame, _, _ = self._terrain_edge(rock)
+                prepared = md.prepare_minimap_frame(frame, fix, fmap)
+                obs = md.inspect_point_on_prepared(point, fix, prepared)
+                self.assertEqual((obs.status, obs.reason), ("absent", "clean_terrain"))
+
+    def test_terrain_edge_small_pillar_by_a_path_needs_matching_outer_samples(self):
+        fmap = _make_flat_map((82, 189, 132))
+        fix = Fix("fls", 640, 640, 2.0, .60)
+        point = Point("pillar", "石碑", "奇波解谜", 520, 640)
+        u, v = map(round, md.project_to_minimap(point.x, point.y, fix))
+        cv2.line(fmap.display[2], (253, 292), (259, 345), (145, 221, 207), 4)
+        cv2.circle(fmap.display[2], (262, 311), 4, (69, 156, 109), -1)
+        frame = _synthesize_live_frame(fmap, fix)
+        tinted = frame.copy()
+        cv2.circle(tinted, (u + 2, v - 9), 4, (65, 141, 122), -1)
+        prepared = md.prepare_minimap_frame(tinted, fix, fmap)
+        self.assertEqual(md.inspect_point_on_prepared(point, fix, prepared).status, "absent")
+
+        # 只在搜索圆内出现同样色块，外环石柱仍是原色，不能当作材质偏色。
+        yy, xx = np.ogrid[:frame.shape[0], :frame.shape[1]]
+        inside = (xx - u) ** 2 + (yy - v) ** 2 <= md.SEARCH_RADIUS ** 2
+        frame[inside] = tinted[inside]
+        prepared = md.prepare_minimap_frame(frame, fix, fmap)
+        self.assertIsNotNone(prepared)
+        self.assertNotEqual(md.inspect_point_on_prepared(point, fix, prepared).status, "absent")
+
+    def test_terrain_edge_keeps_faint_and_offset_icons(self):
+        for rock in (False, True):
+            fmap, fix, point, frame, u, v = self._terrain_edge(rock)
+            for dx, dy in ((0, 0), (-6, -6), (8, 2)):
+                with self.subTest(rock=rock, offset=(dx, dy)):
+                    overlay = frame.copy()
+                    cv2.circle(overlay, (u + dx, v + dy), 6, (64, 68, 72), 2, cv2.LINE_AA)
+                    cv2.line(overlay, (u + dx - 4, v + dy), (u + dx + 4, v + dy),
+                             (232, 235, 240), 2, cv2.LINE_AA)
+                    live = cv2.addWeighted(overlay, .30, frame, .70, 0)
+                    prepared = md.prepare_minimap_frame(live, fix, fmap)
+                    self.assertIsNotNone(prepared)
+                    self.assertNotEqual(md.inspect_point_on_prepared(point, fix, prepared).status, "absent")
+
+    def test_terrain_edge_cannot_choose_the_other_material_to_erase_an_icon(self):
+        fmap, fix, point, frame, u, v = self._terrain_edge(offset=4)
+        # 草岸上的小图标恰好等于草地底色加水侧色偏。逐像素取最小残差会抹掉它。
+        cv2.circle(frame, (u - 7, v), 3, (113, 184, 129), -1)
+        prepared = md.prepare_minimap_frame(frame, fix, fmap)
+        self.assertIsNotNone(prepared)
+        self.assertNotEqual(md.inspect_point_on_prepared(point, fix, prepared).status, "absent")
+
+    def test_terrain_edge_preserves_thin_strokes_lost_in_smoothing(self):
+        fmap, fix, point, frame, u, v = self._terrain_edge(rock=True)
+        for x in range(u - 9, u - 2, 2):
+            cv2.line(frame, (x, v - 9), (x, v - 3), (120, 175, 155), 1)
+        prepared = md.prepare_minimap_frame(frame, fix, fmap)
+        self.assertIsNotNone(prepared)
+        self.assertNotEqual(md.inspect_point_on_prepared(point, fix, prepared).status, "absent")
+
     def test_checked_neighbor_cannot_prove_an_overlapping_puzzle_is_done(self):
         fmap = _make_lush_grass_map()
         fix = Fix("fls", 720, 720, 1.74, .85, .2)
