@@ -374,6 +374,93 @@ class MainPanTests(unittest.TestCase):
         self.assertEqual(w.overlay_revision, 6)
         self.assertTrue(w.dirty_layers)
 
+    def test_wheel_zoom_uses_preview_without_rebuilding_tiles_and_settles_cleanly(self):
+        from bsm.render import preset_route_layer
+
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(lambda: root.winfo_exists() and root.destroy())
+
+        w = ui.MapWindow.__new__(ui.MapWindow)
+        w.root = root
+        w.canvas = tk.Canvas(root, width=640, height=480)
+        w.canvas.pack()
+        root.update_idletasks()
+        w.map_item = w.canvas.create_image(0, 0, anchor="nw")
+        w.ring = w.canvas.create_oval(0, 0, 0, 0)
+        w.done_ring = w.canvas.create_oval(0, 0, 0, 0, state="hidden")
+        w.player = w.canvas.create_image(0, 0, state="hidden")
+        w.scale_item = w.canvas.create_image(0, 0, anchor="sw", tags="scale")
+        w.tooltip_box = w.canvas.create_rectangle(0, 0, 0, 0, state="hidden")
+        w.tooltip = w.canvas.create_text(0, 0, state="hidden")
+        w.scale_key = w.scale_photo = None
+        w.player_photos = {}
+        w.done_flash = None
+        w.fix = w.heading = None
+        w.follow = False
+        w.preview_zoom = 0.5
+        w.zoom = 0.5
+        w.region, w.center = "fls", (1000.0, 1000.0)
+        w.current_tab = "layers"
+        w.draw_mode = None
+        w.draw_pending = w.draw_deferred = False
+        w.draw_timer = w.zoom_settle_timer = None
+        w.pin_items, w.drawing_items, w.map_cache, w.map_view = {}, {}, None, None
+        w.marker_view = w.sweep_draw_key = None
+        w.trail = []
+        w.draw_trail = Mock()
+        w.update_follow = Mock()
+        w.hide_tooltip = Mock()
+        target_pin = Point("z1", "中心宝箱", "宝箱", 1000.0, 1000.0)
+        w.selected = target_pin
+        w.pois = {"fls": POIIndex([target_pin])}
+        w.pin_style = lambda: ui.LEGACY_PIN_STYLE
+        w.extra_points = lambda region: ()
+        w.search_allowed_ids = None
+        w.store = SimpleNamespace(data={"filters": {}, "main_topmost": True}, done=lambda region: set())
+        w.hide_done = Mock(get=Mock(return_value=False))
+        w.visible_catches = Mock(return_value=[])
+        w.explore_view = Mock(return_value=(None, None))
+        w.uncovered_view = Mock(return_value=())
+        w.spawn_view = Mock(return_value=(None, None))
+        w.shown_presets = Mock(return_value=[])
+        w.drawings = Mock(return_value=[])
+        w.region_layers = lambda: (False, False, False)
+        disp2 = np.full((2048, 2048, 3), 90, dtype=np.uint8)
+        disp8 = np.full((512, 512, 3), 90, dtype=np.uint8)
+        w.maps = {"fls": SimpleNamespace(display={2: disp2, 8: disp8})}
+        w.spawn_cache = None
+        w.sweep = sweep.SweepTracker(enabled=True, visible=False)
+        w.dirty_layers = w.drawings_dirty = True
+
+        # 1. 首帧正常构建瓦片
+        with (patch.object(w.canvas, "winfo_width", return_value=640),
+              patch.object(w.canvas, "winfo_height", return_value=480)):
+            w.draw()
+            self.assertGreater(len(w.map_view.tiles), 0)
+
+            with patch.object(w, "draw_tiles", wraps=w.draw_tiles) as dt_spy:
+                # 2. 连续滚轮放大 3 档 + 缩小 2 档：全部走缩放实时预览，0 次整屏瓦片重建
+                for step in (1, 1, 1, -1, -1):
+                    w.adjust_zoom(step, (320, 240))
+                    w.draw()
+                self.assertEqual(dt_spy.call_count, 0)
+                self.assertTrue(w._zoom_preview)
+                self.assertIsNotNone(w.zoom_settle_timer)
+
+                # 3. 停滚落盘（或点击命中）时仅重建 1 次清晰瓦片，且命中坐标精确对齐新缩放
+                hit_pin = w.hit(SimpleNamespace(x=320, y=240))
+                self.assertEqual(dt_spy.call_count, 1)
+                self.assertFalse(w._zoom_preview)
+                self.assertIsNone(w.zoom_settle_timer)
+                self.assertEqual(hit_pin, target_pin)
+
+        # 4. 预设路线瓦片外裁剪：远离路线的瓦片直接返回 None，不分配空 RGBA 图层
+        preset = {"strokes": [{"color": "#5CC8FF", "label": "1",
+                               "points": [(200.0, 200.0), (260.0, 220.0)]}]}
+        self.assertIsNone(preset_route_layer([preset], (4000.0, 4000.0), 1.0, 384, 384, allow_empty=True))
+        self.assertIsNotNone(preset_route_layer([preset], (230.0, 210.0), 1.0, 384, 384, allow_empty=True))
+
 
 class MainWindowOcclusionTests(unittest.TestCase):
     def test_non_topmost_occluded_window_defers_draw_and_resumes_immediately(self):

@@ -13,6 +13,8 @@ import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 import webbrowser
 
+import cv2
+import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
 from .automark import ALL_AUTO_CATEGORIES, AUTO_RADIUS, CATEGORIES_BY_HINT, FIX_MAX_AGE
@@ -29,9 +31,9 @@ from .overlay import OVERLAY_FRAME_INTERVAL, OverlayWindow, WARNING, draw_lines,
 from .poi import POIIndex, Point, enabled
 from .regions import region_revision, regions_if_ready, set_ready_listener
 from .render import (GAME_PIN_STYLE, LEGACY_PIN_STYLE, METERS_PER_PIXEL, SpawnViewport,
-                     clear_region_render_cache,
-                     clipped_route, pin, player_marker, preset_route_layer, scale_pill, screen_point, viewport_image)
-from .explore import SCAN_METERS_STEP
+                     clear_region_render_cache, clipped_route, fast_terrain_rgb, pin, player_marker,
+                     preset_route_layer, scale_pill, screen_point, viewport_image)
+from .explore import SCAN_METERS_STEP, _rgb_tuple
 from .sweep import (SPAWN_RANGE_METERS, SweepTracker, catch_image_path, delete_catch_image,
                     save_catch_image, spawn_layer)
 from .store import (DRAW_COLORS, MAIN_OPACITY_MAX, MAIN_OPACITY_MIN, MAIN_OPACITY_STEP,
@@ -52,6 +54,7 @@ from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, l
 CHOICES = {"auto": "自动", **REGIONS}
 UNCOVERED_MAX_ZOOM = .2
 MAP_TILE_SIZE = 384
+ZOOM_SETTLE_MS = 140
 SHARE_POLL_MS = 40
 MOVE_MODES = (("auto", "自动"), ("foot", "步行"), ("mount", "骑乘"))
 TABS = (("layers", "图层"), ("search", "搜索"), ("nearby", "附近"), ("markers", "标记"), ("sweep", "刷奇波"), ("routes", "路线"))
@@ -197,10 +200,51 @@ class MapTiles:
         self.items = [first]
         self.tiles = {}
         self.icons = {}
+        self._preview_photo = None
+        self._preview_size = None
 
     def clear(self):
         self.tiles.clear()
         self.icons.clear()
+
+    def snapshot_rgb(self, width, height, bg_rgb):
+        if not self.tiles or width <= 0 or height <= 0:
+            return None
+        snap = np.empty((height, width, 3), dtype=np.uint8)
+        snap[:] = bg_rgb
+        size = MAP_TILE_SIZE
+        copied = False
+        for (tx, ty), tile in self.tiles.items():
+            if len(tile) < 3 or tile[2] is None:
+                continue
+            ox, oy = tx * size - self.left, ty * size - self.top
+            dx0, dy0 = max(0, ox), max(0, oy)
+            dx1, dy1 = min(width, ox + size), min(height, oy + size)
+            if dx1 <= dx0 or dy1 <= dy0:
+                continue
+            sx0, sy0 = dx0 - ox, dy0 - oy
+            arr = np.asarray(tile[2])
+            snap[dy0:dy1, dx0:dx1] = arr[sy0:sy0 + (dy1 - dy0), sx0:sx0 + (dx1 - dx0)]
+            copied = True
+        if not copied:
+            return None
+        center = (self.left + width / 2) / self.zoom, (self.top + height / 2) / self.zoom
+        return snap, center, self.zoom, width, height
+
+    def show_preview(self, rgb_array):
+        height, width = rgb_array.shape[:2]
+        img = Image.fromarray(rgb_array, "RGB")
+        if self._preview_photo is None or self._preview_size != (width, height):
+            self._preview_photo = ImageTk.PhotoImage(img, master=self.canvas)
+            self._preview_size = (width, height)
+        else:
+            self._preview_photo.paste(img)
+        c = self.canvas
+        if c.itemcget(self.items[0], "image") != str(self._preview_photo):
+            c.itemconfigure(self.items[0], image=self._preview_photo)
+        c.coords(self.items[0], 0, 0)
+        for item in self.items[1:]:
+            c.itemconfigure(item, image="")
 
     def invalidate_bounds(self, box, zoom):
         if not self.tiles or box is None:
@@ -233,7 +277,7 @@ class MapTiles:
 
         def load(pos):
             image, hits = paint(pos[0] * size, pos[1] * size)
-            self.tiles[pos] = ImageTk.PhotoImage(image, master=c), hits
+            self.tiles[pos] = ImageTk.PhotoImage(image, master=c), hits, image
 
         missing = False
         for i, pos in enumerate(visible):
@@ -2900,11 +2944,78 @@ class MapWindow:
     def wheel(self, event):
         self.adjust_zoom(event.delta/120, (event.x, event.y))
 
+    def _cancel_zoom_preview(self):
+        timer = getattr(self, "zoom_settle_timer", None)
+        if timer is not None:
+            self.root.after_cancel(timer)
+            self.zoom_settle_timer = None
+        self._zoom_preview = False
+        self._zoom_snap = None
+
+    def _finish_zoom_preview(self):
+        self._cancel_zoom_preview()
+        self.marker_view = None
+        if _should_defer_draw(self):
+            self.draw_deferred = True
+            return
+        self.draw()
+
+    def _draw_zoom_preview(self, width, height, zoom, layer_key):
+        snap = getattr(self, "_zoom_snap", None)
+        if (snap is None or snap[0] != self.region or snap[1] != layer_key
+                or self.dirty_layers or self.drawings_dirty
+                or getattr(self, "draw_mode", None) or self.map_view is None):
+            self._cancel_zoom_preview()
+            return False
+        _, _, snap_rgb, snap_center, snap_zoom, snap_w, snap_h = snap
+        scale = zoom / snap_zoom
+        tx = (snap_center[0] - self.center[0]) * zoom + width / 2 - scale * snap_w / 2
+        ty = (snap_center[1] - self.center[1]) * zoom + height / 2 - scale * snap_h / 2
+        matrix = np.array([[scale, 0.0, tx], [0.0, scale, ty]], dtype=np.float32)
+        bg_rgb = _rgb_tuple(C.CANVAS)
+        buf = getattr(self, "_zoom_buf", None)
+        if buf is None or buf.shape != (height, width, 3):
+            buf = self._zoom_buf = np.empty((height, width, 3), dtype=np.uint8)
+        covers_all = (tx <= 0.5 and ty <= 0.5
+                      and tx + scale * snap_w >= width - 0.5
+                      and ty + scale * snap_h >= height - 0.5)
+        if covers_all:
+            cv2.warpAffine(snap_rgb, matrix, (width, height), dst=buf,
+                           flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=bg_rgb)
+        else:
+            data = self.maps.get(self.region)
+            _, _, outer = self.region_layers()
+            fast_terrain_rgb(data, self.center, zoom, width, height, bg_rgb, C.name,
+                             region=self.region, outer=outer, dst=buf)
+            cv2.warpAffine(snap_rgb, matrix, (width, height), dst=buf,
+                           flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_TRANSPARENT)
+        self.map_view.show_preview(buf)
+        if self.selected and self.map_view.contains(self.selected):
+            x, y = screen_point(self.selected.x, self.selected.y, self.center, zoom, width, height)
+            self.canvas.coords(self.ring, x - 13, y - 13, x + 13, y + 13)
+            self.canvas.itemconfigure(self.ring, state="normal")
+        else:
+            self.canvas.itemconfigure(self.ring, state="hidden")
+        return True
+
     def adjust_zoom(self, steps, anchor=None):
         old = self.view_zoom()
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
         minimum = min(.08, width/SIZE, height/SIZE)
         zoom = min(5, max(minimum, old * 1.16**steps))
+        if (zoom != old and not getattr(self, "draw_mode", None)
+                and self.map_view is not None and self.map_view.tiles
+                and min(width, height) > 1):
+            if getattr(self, "_zoom_snap", None) is None:
+                snap = self.map_view.snapshot_rgb(width, height, _rgb_tuple(C.CANVAS))
+                if snap is not None:
+                    self._zoom_snap = (self.region, self.sweep_draw_key, *snap)
+            if getattr(self, "_zoom_snap", None) is not None:
+                self._zoom_preview = True
+                timer = getattr(self, "zoom_settle_timer", None)
+                if timer is not None:
+                    self.root.after_cancel(timer)
+                self.zoom_settle_timer = self.root.after(ZOOM_SETTLE_MS, self._finish_zoom_preview)
         if self.fix is None:
             self.preview_zoom = zoom
         else:
@@ -2919,6 +3030,8 @@ class MapWindow:
         self.request_draw()
 
     def press(self, event):
+        if getattr(self, "_zoom_preview", False):
+            self._finish_zoom_preview()
         if getattr(self, "quick_card_open", None):
             self.close_quick_card()
         self.canvas.focus_set()
@@ -2972,6 +3085,8 @@ class MapWindow:
         self.drag_origin = None
 
     def hit(self, event):
+        if getattr(self, "_zoom_preview", False):
+            self._finish_zoom_preview()
         if self.pin_items:
             items = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
             for item in reversed(items):
@@ -4939,8 +5054,9 @@ class MapWindow:
 
             presets = [p for p, box in view.presets if touches(box)]
             if presets:
-                layer = preset_route_layer(presets, center, zoom, size, size)
-                image.paste(layer, (0, 0), layer)
+                layer = preset_route_layer(presets, center, zoom, size, size, allow_empty=True)
+                if layer is not None:
+                    image.paste(layer, (0, 0), layer)
             if view.strokes:
                 draw_lines(image, (s for s, box in view.strokes if touches(box)),
                            center, zoom, size, size)
@@ -5018,8 +5134,10 @@ class MapWindow:
         layer_key = (self.sweep.version, self.current_tab == "sweep", self.spawn_view(self.region)[0],
                      C.name, self.region_layers())
         if changed_view or layer_key != self.sweep_draw_key or self.drawings_dirty or self.dirty_layers:
-            self.draw_tiles(width, height, zoom, layer_key)
-            self.sweep_draw_key = layer_key
+            if not (getattr(self, "_zoom_preview", False)
+                    and self._draw_zoom_preview(width, height, zoom, layer_key)):
+                self.draw_tiles(width, height, zoom, layer_key)
+                self.sweep_draw_key = layer_key
 
         def screen(x, y):
             return screen_point(x, y, self.center, zoom, width, height)
@@ -5636,8 +5754,8 @@ class MapWindow:
     def cancel_timers(self, event):
         if event.widget is not self.root:
             return
-        for name in ("poll_timer", "overlay_timer", "draw_timer", "save_pending", "migration_notice_timer",
-                     "done_feedback_timer", "hotkey_hint_timer", "startup_style_timer",
+        for name in ("poll_timer", "overlay_timer", "draw_timer", "zoom_settle_timer", "save_pending",
+                     "migration_notice_timer", "done_feedback_timer", "hotkey_hint_timer", "startup_style_timer",
                      "startup_guard_timer", "update_timer", "search_timer", "marker_undo_timer"):
             timer = getattr(self, name, None)
             if timer is not None:

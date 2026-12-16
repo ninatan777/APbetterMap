@@ -41,7 +41,7 @@ def read_tile(path):
         return None
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=256)
 def _read_tile(path):
     image = read_image(path)
     if image is None or image.shape != (256, 256, 3) or image.dtype != np.uint8:

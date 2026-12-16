@@ -51,7 +51,7 @@ def _shaded_display(data, geometry, factor, theme_name):
     return _shade_source(data.display[factor], geometry, factor, 0, 0, theme_name)
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=256)
 def _shaded_tile(data, geometry, left, top, theme_name):
     size = REGION_TILE_SIZE
     source = data.original_crop(left, top, left + size, top + size)
@@ -74,15 +74,37 @@ def clear_region_render_cache():
     forget_regions()
     _shaded_display.cache_clear()
     _shaded_tile.cache_clear()
+    _geometry_boxes.cache_clear()
+
+
+@lru_cache(maxsize=8)
+def _geometry_boxes(geometry):
+    def boxes(items):
+        result = []
+        for pts in items:
+            if len(pts):
+                xs, ys = pts[:, 0], pts[:, 1]
+                result.append((pts, float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())))
+        return tuple(result)
+    return boxes(geometry.borders), boxes(geometry.outer)
 
 
 def _draw_region_lines(image, geometry, layers, left, top, sx, sy):
+    h, w = image.shape[:2]
+    pad = 8.0 / max(1e-6, min(sx, sy))
+    min_x, min_y = left - pad, top - pad
+    max_x, max_y = left + w / sx + pad, top + h / sy + pad
+    border_boxes, outer_boxes = _geometry_boxes(geometry)
     origin = (left, top)
     scale = np.array((sx, sy)) * (1 << REGION_LINE_SHIFT)
     borders = ([np.rint((line - origin) * scale).astype(np.int32)
-                for line in geometry.borders] if layers[0] else [])
+                for line, x0, y0, x1, y1 in border_boxes
+                if x1 >= min_x and x0 <= max_x and y1 >= min_y and y0 <= max_y]
+               if layers[0] else [])
     outer = ([np.rint((polygon - origin) * scale).astype(np.int32)
-              for polygon in geometry.outer] if layers[2] else [])
+              for polygon, x0, y0, x1, y1 in outer_boxes
+              if x1 >= min_x and x0 <= max_x and y1 >= min_y and y0 <= max_y]
+             if layers[2] else [])
     for points, closed, (halo, stroke, thickness, halo_width) in (
             (borders, False, REGION_BORDER_STYLE), (outer, True, REGION_OUTER_STYLE)):
         if points:
@@ -223,14 +245,58 @@ def viewport_image(data, center, zoom, width, height, explored=None, theme_name=
     if geometry:
         sx, sy = size[0] / ((x2-x1)*factor), size[1] / ((y2-y1)*factor)
         _draw_region_lines(scaled, geometry, region_layers, x1*factor, y1*factor, sx, sy)
-    image = Image.fromarray(cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB))
-    if geometry and region_layers[1]:
-        _draw_region_labels(image, geometry, zoom, x1*factor, y1*factor, sx, sy)
+    rgb = cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB)
     offset = round((x1-left)*z), round((y1-top)*z)
-    if explored is not None:
-        from .explore import tint_image
-        tint_image(image, explored, center, zoom, width, height, offset, PALETTES[theme_name]["EXPLORED"])
+    draw_labels = bool(geometry and region_layers[1] and zoom <= REGION_LABEL_MAX_ZOOM)
+    if explored is not None and not draw_labels:
+        from .explore import tint_rgb_array
+        tint_rgb_array(rgb, explored, center, zoom, width, height, offset, PALETTES[theme_name]["EXPLORED"])
+    image = Image.fromarray(rgb)
+    if draw_labels:
+        _draw_region_labels(image, geometry, zoom, x1*factor, y1*factor, sx, sy)
+        if explored is not None:
+            from .explore import tint_image
+            tint_image(image, explored, center, zoom, width, height, offset, PALETTES[theme_name]["EXPLORED"])
     return image, *offset
+
+
+def fast_terrain_rgb(data, center, zoom, width, height, bg_rgb, theme_name="dark", *,
+                     region=None, outer=False, dst=None):
+    """单次内存底图快速缩放（仅读驻留内存的 d2/d8 缓存，供滚轮缩放实时预览补边使用）。"""
+    out = dst if (dst is not None and dst.shape == (height, width, 3)) else np.empty((height, width, 3), dtype=np.uint8)
+    if data is None or width <= 0 or height <= 0:
+        out[:] = bg_rgb
+        return out
+    factor = 8 if (zoom <= .25 and 8 in data.display) else 2
+    display = data.display.get(factor)
+    if display is None:
+        out[:] = bg_rgb
+        return out
+    z = zoom * factor
+    limit = SIZE // factor
+    left = center[0] / factor - width / (2 * z)
+    top = center[1] / factor - height / (2 * z)
+    x1, y1 = max(0, math.floor(left)), max(0, math.floor(top))
+    x2, y2 = min(limit, math.ceil(left + width / z)), min(limit, math.ceil(top + height / z))
+    if x2 <= x1 or y2 <= y1:
+        out[:] = bg_rgb
+        return out
+    geometry = (regions_if_ready() or {}).get(region) if outer and region else None
+    source = _shaded_display(data, geometry, factor, theme_name) if geometry is not None else display
+    crop = source[y1:y2, x1:x2]
+    sw, sh = max(1, round((x2 - x1) * z)), max(1, round((y2 - y1) * z))
+    scaled = cv2.resize(crop, (sw, sh), interpolation=cv2.INTER_LINEAR)
+    ox, oy = round((x1 - left) * z), round((y1 - top) * z)
+    dx0, dy0 = max(0, ox), max(0, oy)
+    sx0, sy0 = dx0 - ox, dy0 - oy
+    cw = min(width - dx0, sw - sx0)
+    ch = min(height - dy0, sh - sy0)
+    if dx0 > 0 or dy0 > 0 or dx0 + cw < width or dy0 + ch < height:
+        out[:] = bg_rgb
+    if cw > 0 and ch > 0:
+        cv2.cvtColor(scaled[sy0:sy0 + ch, sx0:sx0 + cw], cv2.COLOR_BGR2RGB,
+                     dst=out[dy0:dy0 + ch, dx0:dx0 + cw])
+    return out
 
 
 PRESET_ROUTE_ALPHA = 217
@@ -245,48 +311,85 @@ PRESET_OVERLAY_MARGIN = 48
 PRESET_OVERLAY_CACHE_SIZE = 4
 
 
-def preset_route_layer(presets, center, zoom, width, height):
-    layer = Image.new("RGBA", (width, height))
-    draw = ImageDraw.Draw(layer)
+def preset_route_layer(presets, center, zoom, width, height, *, allow_empty=False):
+    margin = 24
+    layer = draw = label_font = None
     for preset in presets:
         for index, stroke in enumerate(preset["strokes"], 1):
             pts = [screen_point(x, y, center, zoom, width, height) for x, y in stroke["points"]]
+            if not pts:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            if max(xs) < -margin or min(xs) > width + margin or max(ys) < -margin or min(ys) > height + margin:
+                continue
+            # 只保留与当前视口/瓦片相交的连续线段子串（两端各多留 1 点保持 curve 拐角一致）
+            visible_flags = [
+                (max(x1, x2) >= -margin and min(x1, x2) <= width + margin
+                 and max(y1, y2) >= -margin and min(y1, y2) <= height + margin)
+                for (x1, y1), (x2, y2) in zip(pts, pts[1:])
+            ]
+            sx0, sy0 = pts[0]
+            ex0, ey0 = pts[-1]
+            start_vis = (-margin - 16 <= sx0 <= width + margin + 16
+                         and -margin - 16 <= sy0 <= height + margin + 16)
+            end_vis = (-margin <= ex0 <= width + margin and -margin <= ey0 <= height + margin)
+            if not any(visible_flags) and not start_vis and not end_vis:
+                continue
+            if layer is None:
+                layer = Image.new("RGBA", (width, height))
+                draw = ImageDraw.Draw(layer)
             hex_color = stroke["color"]
             color = tuple(int(hex_color[i:i+2], 16) for i in (1, 3, 5)) + (PRESET_ROUTE_ALPHA,)
             # 和手绘路线一样先画深色描边，避免在花哨底图上看不清。
-            draw.line(pts, fill=PRESET_SHADOW, width=PRESET_SHADOW_WIDTH, joint="curve")
-            draw.line(pts, fill=color, width=PRESET_ROUTE_WIDTH, joint="curve")
+            n_segs = len(visible_flags)
+            i = 0
+            while i < n_segs:
+                if not visible_flags[i]:
+                    i += 1
+                    continue
+                j = i
+                while j < n_segs and visible_flags[j]:
+                    j += 1
+                run = pts[max(0, i - 1):min(len(pts), j + 2)]
+                draw.line(run, fill=PRESET_SHADOW, width=PRESET_SHADOW_WIDTH, joint="curve")
+                draw.line(run, fill=color, width=PRESET_ROUTE_WIDTH, joint="curve")
+                i = j
             until_arrow = PRESET_ARROW_SPACING
-            for (x, y), (nx, ny) in zip(pts, pts[1:]):
+            size = PRESET_ARROW_SIZE
+            for seg_vis, ((x, y), (nx, ny)) in zip(visible_flags, zip(pts, pts[1:])):
                 dx, dy = nx - x, ny - y
                 length = math.hypot(dx, dy)
                 if length < until_arrow:
                     until_arrow -= length
                     continue
-                ux, uy = dx / length, dy / length
-                size = PRESET_ARROW_SIZE
-                # Clip the arrow iteration on the dominant axis; the phase still follows the whole stroke.
-                axis, unit, extent = (x, ux, width) if abs(ux) >= abs(uy) else (y, uy, height)
-                near, far = sorted(((-size - axis) / unit, (extent + size - axis) / unit))
-                first = max(0, math.ceil((near - until_arrow) / PRESET_ARROW_SPACING))
-                last = math.floor((min(length, far) - until_arrow) / PRESET_ARROW_SPACING)
-                for step in range(first, last + 1):
-                    offset = until_arrow + step * PRESET_ARROW_SPACING
-                    px, py = x + ux * offset, y + uy * offset
-                    if -size <= px <= width + size and -size <= py <= height + size:
-                        bx, by = px - ux * size, py - uy * size
-                        draw.line(((bx - uy * size, by + ux * size), (px, py),
-                                   (bx + uy * size, by - ux * size)), fill=color, width=PRESET_ROUTE_WIDTH)
+                if seg_vis:
+                    ux, uy = dx / length, dy / length
+                    # Clip the arrow iteration on the dominant axis; the phase still follows the whole stroke.
+                    axis, unit, extent = (x, ux, width) if abs(ux) >= abs(uy) else (y, uy, height)
+                    near, far = sorted(((-size - axis) / unit, (extent + size - axis) / unit))
+                    first = max(0, math.ceil((near - until_arrow) / PRESET_ARROW_SPACING))
+                    last = math.floor((min(length, far) - until_arrow) / PRESET_ARROW_SPACING)
+                    for step in range(first, last + 1):
+                        offset = until_arrow + step * PRESET_ARROW_SPACING
+                        px, py = x + ux * offset, y + uy * offset
+                        if -size <= px <= width + size and -size <= py <= height + size:
+                            bx, by = px - ux * size, py - uy * size
+                            draw.line(((bx - uy * size, by + ux * size), (px, py),
+                                       (bx + uy * size, by - ux * size)), fill=color, width=PRESET_ROUTE_WIDTH)
                 until_arrow = PRESET_ARROW_SPACING - (length - until_arrow) % PRESET_ARROW_SPACING
-            x, y = pts[-1]
-            r = PRESET_END_RADIUS
-            draw.ellipse((x-r, y-r, x+r, y+r), outline=color, width=PRESET_ROUTE_WIDTH)
-            x, y = pts[0]
-            label = stroke.get("label", str(index))
-            label_font = ui_font(11)
-            r = max(PRESET_START_RADIUS, math.ceil(label_font.getlength(label) / 2) + 3)
-            draw.ellipse((x-r, y-r, x+r, y+r), fill=color)
-            draw.text((x, y), label, fill=(16, 21, 31, PRESET_ROUTE_ALPHA), font=label_font, anchor="mm")
+            if end_vis:
+                r = PRESET_END_RADIUS
+                draw.ellipse((ex0-r, ey0-r, ex0+r, ey0+r), outline=color, width=PRESET_ROUTE_WIDTH)
+            if start_vis:
+                label = stroke.get("label", str(index))
+                if label_font is None:
+                    label_font = ui_font(11)
+                r = max(PRESET_START_RADIUS, math.ceil(label_font.getlength(label) / 2) + 3)
+                draw.ellipse((sx0-r, sy0-r, sx0+r, sy0+r), fill=color)
+                draw.text((sx0, sy0), label, fill=(16, 21, 31, PRESET_ROUTE_ALPHA), font=label_font, anchor="mm")
+    if layer is None:
+        return None if allow_empty else Image.new("RGBA", (width, height))
     return layer
 
 

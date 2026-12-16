@@ -279,6 +279,30 @@ def compose_coverage_box(dst, terrain, fg, inside, color, box):
                             + out[ys, xs].astype(np.uint16) * (255 - a) + 127) // 255).astype(np.uint8)
 
 
+def tint_rgb_array(arr, cells, center, zoom, width, height, offset, color):
+    """直接在 RGB numpy 数组上原位绘制已扫覆盖区，避免 PIL crop/paste 拷贝。"""
+    h_img, w_img = arr.shape[:2]
+    inside = coverage_mask(cells, center, zoom, width, height, offset, (w_img, h_img))
+    if inside is None:
+        return False
+    x, y, w, h = cv2.boundingRect(inside)
+    if w == 0 or h == 0:
+        return False
+    x0, y0 = max(0, x - 4), max(0, y - 4)
+    x1, y1 = min(w_img, x + w + 4), min(h_img, y + h + 4)
+    sub = arr[y0:y1, x0:x1]
+    ins = inside[y0:y1, x0:x1]
+    rgb = _rgb_tuple(color)
+    cv2.copyTo(cv2.LUT(sub, _blend_lut(rgb, COVERAGE_ALPHA)), ins, sub)
+    edge = cv2.morphologyEx(ins, cv2.MORPH_GRADIENT, _KERNEL_3)
+    halo = cv2.dilate(edge, _KERNEL_3)
+    if cv2.countNonZero(halo):
+        cv2.copyTo(cv2.LUT(sub, _blend_lut(HALO_COLOR, HALO_ALPHA)), halo, sub)
+    if cv2.countNonZero(edge):
+        sub[edge != 0] = rgb
+    return True
+
+
 def tint_image(image, cells, center, zoom, width, height, offset, color):
     """在地图上标出已扫区域：半透明暖色填充 + 带深色描边的亮色轮廓，边缘平滑（不再是方格锯齿）。"""
     inside = coverage_mask(cells, center, zoom, width, height, offset, image.size)
