@@ -136,6 +136,7 @@ class LiveWorker:
         self.resume_sampling = SimpleQueue()
         self.thread = None
         self.diagnostic_snapshot = None
+        self.search_misses = 0
         self.game_window = None
         self.region = region
         self.tracking_selection = 0, region
@@ -666,6 +667,7 @@ class LiveWorker:
                 logging.info("%s", state)
                 previous_state = state
             display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
+            self.search_misses = tracker.search_misses if tracker.visible else 0
             self.events.put(("frame", (generation, fix, display_state, elapsed, fps, heading)))
             if foreground and isinstance(capture, Capture):
                 foreground = capture.foreground_now()

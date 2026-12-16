@@ -3472,7 +3472,8 @@ class MapWindow:
         self.overlay_exclude_button.update_label(("● " if cfg["exclude_capture"] else "○ ") + "对截屏隐身",
                                                  cfg["exclude_capture"])
         auto_hide = cfg.get("hide_when_unreadable", True)
-        self.overlay_auto_hide_button.update_label(("● " if auto_hide else "○ ") + "小地图不可见时自动隐藏", auto_hide)
+        self.overlay_auto_hide_button.update_label(("● " if auto_hide else "○ ") + "小地图不可见/无匹配时自动隐藏",
+                                                   auto_hide)
         footer = cfg["hotkey_footer"]
         self.hotkey_footer_button.update_label(("● " if footer else "○ ") + "悬浮窗显示快捷键提示", footer)
         self.overlay_opacity.set(f"透明度 {cfg['opacity']:.0%}")
@@ -4908,10 +4909,7 @@ class MapWindow:
                     self.update_tracker_status(state, level)
                     score = f"匹配 {fix.score:.2f}  ·  " if fix else ""
                     now = perf_counter()
-                    if state == "小地图不可见":
-                        self.overlay.set_minimap_readable(False, now)
-                    elif state != "正在校准小地图":
-                        self.overlay.set_minimap_readable(True, now)
+                    self.overlay.set_tracking_state(state, now, getattr(self.worker, "search_misses", 0))
                     self.update_game_window_buttons(state, now)
                     hint = self.search_hint(fix, state, now)
                     if now >= max(self.route_limit_until, self.status_notice_until):

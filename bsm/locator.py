@@ -314,6 +314,7 @@ class Tracker:
         self.fogged = False
         self.last_search_s = self.candidate_search_s = 0
         self.search_outcome = None
+        self.search_misses = 0
         self.lose()
 
     def lose(self, *, preserve_global=True):
@@ -323,6 +324,7 @@ class Tracker:
             self.next_global = -math.inf
             self.global_interval = SEARCH_INTERVAL
             self.try_last_region = True
+            self.search_misses = 0
         elif self.candidate or self.temporal:
             self.try_last_region = False
         if self.provisional:
@@ -346,6 +348,7 @@ class Tracker:
         self.last_fix = fix
         self.last_fix_time = now
         self.anchor = fix, now
+        self.search_misses = 0
         if not self.provisional:
             self.confirmed_fix, self.confirmed_fix_time = fix, now
 
@@ -383,6 +386,10 @@ class Tracker:
                      and captured - self.candidate[1] <= self.pair_age)
         # The automatic last-region probe cannot establish a global top-1.
         fix = self.offer_global(vote, captured, temporal_scope=region == self.region)
+        if fix is not None:
+            self.search_misses = 0
+        elif (not self.anchor or self.provisional) and not self.candidate and not self.temporal:
+            self.search_misses += 1
         if (self.temporal and not self.candidate) or self.search_outcome == "temporal":
             self.global_interval = SEARCH_INTERVAL
             self.next_global = max(now, captured + SEARCH_INTERVAL)

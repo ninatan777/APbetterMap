@@ -93,7 +93,8 @@ class OverlayMathTests(unittest.TestCase):
             self.assertEqual(update(14, hwnd=3), (hint, True))
 
     def test_auto_hide_when_minimap_unreadable_with_debounce_and_guards(self):
-        from bsm.overlay import AUTO_HIDE_DELAY
+        from bsm.locator import Fix, Tracker
+        from bsm.overlay import AUTO_HIDE_DELAY, AUTO_HIDE_SEARCH_FALLBACK, AUTO_HIDE_SEARCH_MISSES
 
         overlay = OverlayWindow(None, {**overlay_defaults(), "enabled": True, "exclude_capture": True}, Mock())
         overlay.hwnd, overlay.window = 2, Mock()
@@ -108,68 +109,114 @@ class OverlayMathTests(unittest.TestCase):
             def tick(now, *, snap_roi=None):
                 overlay.update(now, (1, client, snap_roi), None, None, {}, Mock(), 0)
 
-            # 1. 正常可读状态：显示悬浮窗
-            overlay.set_minimap_readable(True, 1.0)
+            # 1. 正常定位状态：显示悬浮窗
+            overlay.set_tracking_state("已定位", 1.0)
             tick(1.0)
             self.assertTrue(overlay.shown)
             self.assertEqual(overlay.shown_game, 1)
 
-            # 2. 短暂 1 帧不可见（< AUTO_HIDE_DELAY）：防抖不隐藏；恢复可读后重置计时
-            overlay.set_minimap_readable(False, 2.0)
+            # 2. 短暂 1 帧不可见（< AUTO_HIDE_DELAY）：防抖不隐藏；恢复定位后重置计时
+            overlay.set_tracking_state("小地图不可见", 2.0)
             tick(2.2)
             self.assertTrue(overlay.shown)
-            overlay.set_minimap_readable(True, 2.3)
+            overlay.set_tracking_state("已定位", 2.3)
             tick(2.3)
             self.assertTrue(overlay.shown)
             self.assertIsNone(overlay.unreadable_since)
 
-            # 3. 持续不可见达到 AUTO_HIDE_DELAY（副本/家园）：自动隐藏且保留 shown_game（不反复弹快捷键条）
-            overlay.set_minimap_readable(False, 3.0)
+            # 3. 持续不可见达到 AUTO_HIDE_DELAY（副本/切图加载）：自动隐藏且保留 shown_game
+            overlay.set_tracking_state("小地图不可见", 3.0)
             tick(3.0 + AUTO_HIDE_DELAY - 0.05)
             self.assertTrue(overlay.shown)
             tick(3.0 + AUTO_HIDE_DELAY)
             self.assertFalse(overlay.shown)
+            self.assertTrue(overlay.auto_hidden)
             self.assertEqual(overlay.shown_game, 1)
             show_window.assert_called_with(2, 0)
 
-            # 4. 恢复可读：立即显示且不会重新触发 5 秒快捷键提示
-            overlay.set_minimap_readable(True, 10.0)
+            # 4. 切图加载完进入「星临者的家园」变为「搜索中」：已处于自动隐藏态时绝不弹出闪现
+            overlay.set_tracking_state("搜索中", 5.0, search_misses=0)
+            tick(5.0)
+            self.assertFalse(overlay.shown)
+            self.assertTrue(overlay.auto_hidden)
+
+            # 5. 回到大世界重新定位成功：立即恢复显示且不重复触发 5 秒快捷键提示条
+            overlay.set_tracking_state("已定位", 10.0)
             tick(10.0)
             self.assertTrue(overlay.shown)
+            self.assertFalse(overlay.auto_hidden)
             self.assertEqual(overlay.draw_chrome.call_args.args[-1], ("", False))
 
-            # 5. 已隐藏状态下直接切回处于不可见场景的游戏：不闪现 0.5 秒
+            # 6. 原本显示时进入「星临者的家园」（有小地图但无法匹配）：前 2 次搜图失败保持显示，第 3 次失败自动隐藏
+            overlay.set_tracking_state("搜索中", 11.0, search_misses=1)
+            tick(11.5)
+            self.assertTrue(overlay.shown)
+            overlay.set_tracking_state("搜索中", 12.0, search_misses=AUTO_HIDE_SEARCH_MISSES - 1)
+            tick(12.5)
+            self.assertTrue(overlay.shown)
+            overlay.set_tracking_state("搜索中", 13.0, search_misses=AUTO_HIDE_SEARCH_MISSES)
+            tick(13.0)
+            self.assertFalse(overlay.shown)
+            self.assertTrue(overlay.auto_hidden)
+
+            # 7. 未收到 search_misses 但持续「搜索中」超过兜底时长：同样自动隐藏；恢复「未探索区域」或「已定位」立刻显示
+            overlay.set_tracking_state("已定位", 20.0)
+            tick(20.0)
+            self.assertTrue(overlay.shown)
+            overlay.set_tracking_state("搜索中", 21.0, search_misses=0)
+            tick(21.0 + AUTO_HIDE_SEARCH_FALLBACK - 0.1)
+            self.assertTrue(overlay.shown)
+            tick(21.0 + AUTO_HIDE_SEARCH_FALLBACK)
+            self.assertFalse(overlay.shown)
+            overlay.set_tracking_state("未探索区域", 30.0)
+            tick(30.0)
+            self.assertTrue(overlay.shown)
+
+            # 8. 已隐藏状态下直接切回小地图不可见场景：不闪现 0.5 秒
             overlay.hide()
-            overlay.set_minimap_readable(False, 12.0)
-            tick(12.0)
+            overlay.set_tracking_state("小地图不可见", 32.0)
+            tick(32.0)
             self.assertFalse(overlay.shown)
 
-            # 6. 编辑态与预览态下即使小地图不可见也必须保持显示
+            # 9. 编辑态与预览态下即使不可见或搜索失败也必须保持显示
             overlay.preview = True
-            tick(13.0)
+            tick(33.0)
             self.assertTrue(overlay.shown)
             overlay.preview = False
-            tick(13.1)
+            tick(33.1)
             self.assertFalse(overlay.shown)
             overlay.editing = True
-            tick(13.2)
+            tick(33.2)
             self.assertTrue(overlay.shown)
             overlay.editing = False
-            tick(13.3)
+            tick(33.3)
             self.assertFalse(overlay.shown)
 
-            # 7. 若悬浮窗自身遮挡游戏小地图（overlap=True）：禁止自动隐藏，避免“隐藏->可读->显示->遮挡”死循环
+            # 10. 若悬浮窗自身遮挡游戏小地图（overlap=True）：禁止自动隐藏，避免死循环
             overlay.settings["exclude_capture"] = False
             overlay.settings["x"], overlay.settings["y"] = 0.01, 0.01
-            tick(14.0, snap_roi=roi)
+            tick(34.0, snap_roi=roi)
             self.assertTrue(overlay.overlap)
             self.assertTrue(overlay.shown)
 
-            # 8. 关闭 hide_when_unreadable 开关后恢复常显
+            # 11. 关闭 hide_when_unreadable 开关后恢复常显
             overlay.settings["exclude_capture"] = True
             overlay.settings["hide_when_unreadable"] = False
-            tick(15.0)
+            tick(35.0)
             self.assertTrue(overlay.shown)
+
+        # 12. 验证 Tracker.finish_search 的连续失败计数：无候选时累加、出现候选不累加、定位成功清零
+        tracker = Tracker(Mock())
+        tracker.finish_search(None, 1.0, None)
+        tracker.finish_search(None, 2.0, None)
+        self.assertEqual(tracker.search_misses, 2)
+        candidate = Fix("fls", 1000.0, 1000.0, 1.74, 0.56, 0.08)
+        tracker.finish_search(candidate, 3.0, None)
+        self.assertIsNotNone(tracker.candidate)
+        self.assertEqual(tracker.search_misses, 2)
+        strong_fix = Fix("fls", 1000.0, 1000.0, 1.74, 0.72, 0.15)
+        tracker.finish_search(strong_fix, 4.0, None)
+        self.assertEqual(tracker.search_misses, 0)
 
     def test_calibrating_state_does_not_clear_unreadable_in_poll(self):
         from bsm import ui
@@ -200,7 +247,7 @@ class OverlayMathTests(unittest.TestCase):
         win.migration_card = None
         win.current_tab = "layers"
         win.root = Mock()
-        win.worker = Mock()
+        win.worker = Mock(search_misses=0)
 
         # 1. 小地图不可见 -> 记录 unreadable_since
         win.worker.drain.return_value = [("frame", (1, None, "小地图不可见", 1.0, 5.0, None))]
@@ -213,10 +260,21 @@ class OverlayMathTests(unittest.TestCase):
         win.poll()
         self.assertEqual(win.overlay.unreadable_since, since)
 
-        # 3. 切回大世界出现「搜索中」-> 立即清除 unreadable_since 恢复显示
+        # 3. 进入家园持续「搜索中」且 worker.search_misses=3 -> 同步传给 overlay
+        win.worker.search_misses = 3
         win.worker.drain.return_value = [("frame", (1, None, "搜索中", 1.0, 5.0, None))]
         win.poll()
         self.assertIsNone(win.overlay.unreadable_since)
+        self.assertIsNotNone(win.overlay.searching_since)
+        self.assertEqual(win.overlay.search_misses, 3)
+
+        # 4. 回到大世界「已定位」-> 立即清除隐藏状态
+        win.worker.search_misses = 0
+        win.worker.drain.return_value = [("frame", (1, None, "已定位", 1.0, 5.0, None))]
+        win.poll()
+        self.assertIsNone(win.overlay.searching_since)
+        self.assertEqual(win.overlay.search_misses, 0)
+        self.assertFalse(win.overlay.auto_hidden)
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows overlay")
